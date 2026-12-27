@@ -1,0 +1,279 @@
+@import "tailwindcss";
+
+/* ── Theme tokens ─────────────────────────────────────────────────────────────────────── */
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #131417;
+  --surface: #191a1e;
+  --raised: #212329;
+  --hover: #282a31;
+  --border: #2b2d34;
+  --border-strong: #3d404a;
+  --text: #e4e5e9;
+  --text-2: #a6a9b4;
+  --text-3: #868995;
+  --accent: #8f9dfa;
+  --accent-strong: #a4b0fb;
+  --accent-fg: #101223;
+  --accent-soft: rgb(143 157 250 / 0.14);
+  --ok: #6fca8f;
+  --warn: #e0b064;
+  --danger: #f2857f;
+  --danger-soft: rgb(242 133 127 / 0.12);
+  --warn-soft: rgb(224 176 100 / 0.12);
+  --ok-soft: rgb(111 202 143 / 0.12);
+  --shadow: 0 8px 28px rgb(0 0 0 / 0.45);
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f6f6f3;
+  --surface: #ffffff;
+  --raised: #f0f0ec;
+  --hover: #e9e9e4;
+  --border: #e1e1db;
+  --border-strong: #c9c9c1;
+  --text: #1d1e22;
+  --text-2: #51545c;
+  --text-3: #686b74;
+  --accent: #4651c9;
+  --accent-strong: #3640ad;
+  --accent-fg: #ffffff;
+  --accent-soft: rgb(70 81 201 / 0.1);
+  --ok: #1c7541;
+  --warn: #8f5a08;
+  --danger: #bd372e;
+  --danger-soft: rgb(189 55 46 / 0.08);
+  --warn-soft: rgb(143 90 8 / 0.09);
+  --ok-soft: rgb(28 117 65 / 0.09);
+  --shadow: 0 8px 28px rgb(20 20 30 / 0.14);
+}
+
+@theme inline {
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-raised: var(--raised);
+  --color-hover: var(--hover);
+  --color-line: var(--border);
+  --color-line-strong: var(--border-strong);
+  --color-fg: var(--text);
+  --color-muted: var(--text-2);
+  --color-faint: var(--text-3);
+  --color-accent: var(--accent);
+  --color-accent-strong: var(--accent-strong);
+  --color-accent-fg: var(--accent-fg);
+  --color-accent-soft: var(--accent-soft);
+  --color-ok: var(--ok);
+  --color-warn: var(--warn);
+  --color-danger: var(--danger);
+  --color-danger-soft: var(--danger-soft);
+  --color-warn-soft: var(--warn-soft);
+  --color-ok-soft: var(--ok-soft);
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, "Helvetica Neue", Arial, sans-serif;
+  --font-serif: "Iowan Old Style", "Charter", "Palatino Linotype", Palatino, "Source Serif Pro", Georgia, serif;
+  --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  --shadow-pop: var(--shadow);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  overflow: hidden;
+  cursor: default;
+}
+button {
+  cursor: default;
+}
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+::selection {
+  background: var(--accent-soft);
+}
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+/* ── Note content ─────────────────────────────────────────────────────────────────────── */
+.prose-note {
+  font-size: 15px;
+  line-height: 1.68;
+  color: var(--text);
+  max-width: 68ch;
+  overflow-wrap: break-word;
+}
+.prose-note > :first-child {
+  margin-top: 0;
+}
+.prose-note > :last-child {
+  margin-bottom: 0;
+}
+.prose-note p,
+.prose-note ul,
+.prose-note ol,
+.prose-note blockquote,
+.prose-note pre,
+.prose-note .table-wrap {
+  margin: 0 0 1em;
+}
+.prose-note h1,
+.prose-note h2,
+.prose-note h3,
+.prose-note h4 {
+  font-weight: 650;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+  margin: 1.7em 0 0.55em;
+}
+.prose-note h1 {
+  font-size: 1.3em;
+}
+.prose-note h2 {
+  font-size: 1.12em;
+}
+.prose-note h3,
+.prose-note h4 {
+  font-size: 1em;
+}
+.prose-note ul {
+  list-style: disc;
+  padding-left: 1.3em;
+}
+.prose-note ol {
+  list-style: decimal;
+  padding-left: 1.5em;
+}
+.prose-note li {
+  margin: 0.25em 0;
+}
+.prose-note li::marker {
+  color: var(--text-3);
+}
+.prose-note li > p {
+  margin: 0;
+}
+.prose-note strong {
+  font-weight: 650;
+}
+.prose-note blockquote {
+  border-left: 2px solid var(--border-strong);
+  padding: 0.1em 0 0.1em 1em;
+  color: var(--text-2);
+}
+.prose-note code {
+  font-family: var(--font-mono);
+  font-size: 0.86em;
+  background: var(--raised);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0.08em 0.32em;
+}
+.prose-note pre {
+  background: var(--raised);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.75em 0.95em;
+  overflow-x: auto;
+  line-height: 1.5;
+}
+.prose-note pre code {
+  background: none;
+  border: 0;
+  padding: 0;
+  font-size: 0.85em;
+}
+.prose-note .table-wrap {
+  overflow-x: auto;
+}
+.prose-note table {
+  border-collapse: collapse;
+  font-size: 0.92em;
+  width: 100%;
+}
+.prose-note th,
+.prose-note td {
+  text-align: left;
+  padding: 0.4em 0.7em 0.4em 0;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+.prose-note th {
+  font-weight: 600;
+  color: var(--text-2);
+  font-size: 0.9em;
+  border-bottom-color: var(--border-strong);
+}
+.prose-note hr {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: 1.6em 0;
+}
+.prose-note a,
+.prose-note .wikilink {
+  color: var(--accent);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  text-underline-offset: 2.5px;
+  cursor: pointer;
+}
+.prose-note a:hover,
+.prose-note .wikilink:hover {
+  text-decoration-color: var(--accent);
+}
+.prose-note .wikilink-missing {
+  color: var(--text-3);
+  text-decoration: underline dotted;
+  text-decoration-color: var(--border-strong);
+  text-underline-offset: 2.5px;
+  cursor: help;
+}
+.prose-note img {
+  max-width: 100%;
+  border-radius: 6px;
+}
+
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes pulse-dot {
+  50% {
+    opacity: 0.35;
+  }
+}
+.animate-toast {
+  animation: toast-in 160ms ease-out;
+}
+.animate-fade {
+  animation: fade-in 140ms ease-out;
+}
+.animate-pulse-dot {
+  animation: pulse-dot 1.2s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation-duration: 1ms !important;
+    transition-duration: 1ms !important;
+  }
+}

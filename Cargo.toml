@@ -1,6 +1,5 @@
 [workspace]
-members = ["crates/postgrad-a11y"]
-exclude = ["crates/postgrad-core", "apps/postgrad"]
+members = ["crates/postgrad-a11y", "crates/postgrad-core", "apps/postgrad/src-tauri"]
 resolver = "2"
 
 [profile.release]

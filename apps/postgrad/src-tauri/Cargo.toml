@@ -1,0 +1,30 @@
+[package]
+name = "postgrad"
+version = "0.1.0"
+edition = "2021"
+description = "postgrad: shake the mouse over what you are reading to save it into a Markdown knowledge vault with spaced repetition"
+publish = false
+
+[lib]
+name = "postgrad_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "postgrad"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+postgrad-core = { path = "../../../crates/postgrad-core" }
+postgrad-a11y = { path = "../../../crates/postgrad-a11y" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = ["tray-icon", "protocol-asset", "image-png"] }
+tauri-plugin-notification = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-single-instance = "2"
+
+[dev-dependencies]
+tempfile = "3"

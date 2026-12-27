@@ -45,11 +45,12 @@ The macOS code is behind `cfg(target_os = "macos")`, so the commands above do
 not compile it on Linux. To type-check it without a Mac or Xcode:
 
 ```sh
-DOCS_RS=1 cargo check --workspace --all-targets --target aarch64-apple-darwin
+scripts/typecheck-macos.sh
 ```
 
-`DOCS_RS=1` lets the Apple-framework dependencies skip the build steps that
-need the macOS SDK. This is a type-check only: it does not link or run
+The script sets `DOCS_RS=1`, which lets the Apple-framework dependencies skip
+the build steps that need the macOS SDK, and substitutes a stub C compiler for
+the bundled SQLite build. This is a type-check only: it does not link or run
 anything.
 
 Runtime behaviour on macOS (the shake gesture, the screenshot, the

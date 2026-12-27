@@ -1,0 +1,196 @@
+import { ArrowLeft, ExternalLink, FileText, Lightbulb, StickyNote, X } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { api } from "../lib/api";
+import { dueLabel, hostOf, fileName, plural } from "../lib/format";
+import { errorMessage, useApp } from "../lib/store";
+import type { Card, Note, NoteKind, NoteRef } from "../lib/types";
+import { noteBody } from "../lib/wikilinks";
+import { Markdown } from "./Markdown";
+import { Button, IconButton, Pill, SectionLabel, Spinner, cx } from "./ui";
+
+export function KindIcon({ kind, className }: { kind: NoteKind | string; className?: string }) {
+  const Icon = kind === "concept" ? Lightbulb : kind === "source" ? FileText : StickyNote;
+  return <Icon className={cx("h-3.5 w-3.5 shrink-0", kind === "concept" ? "text-accent" : kind === "source" ? "text-warn" : "text-faint", className)} aria-hidden="true" />;
+}
+
+type Props = {
+  noteId: string;
+  onOpenNote: (id: string) => void;
+  onClose: () => void;
+  canGoBack: boolean;
+  onBack: () => void;
+};
+
+export function NotePanel({ noteId, onOpenNote, onClose, canGoBack, onBack }: Props) {
+  const { vaultVersion, attempt } = useApp();
+  const [note, setNote] = useState<Note | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const scroller = useRef<HTMLDivElement>(null);
+  const shownId = useRef<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setError(null);
+    api
+      .getNote(noteId)
+      .then((n) => {
+        if (cancelled) return;
+        setNote(n);
+        if (shownId.current !== n.id) scroller.current?.scrollTo({ top: 0 });
+        shownId.current = n.id;
+      })
+      .catch((e) => {
+        if (!cancelled) setError(errorMessage(e));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [noteId, vaultVersion]);
+
+  const loading = !error && note?.id !== noteId;
+  const current = note?.id === noteId ? note : null;
+
+  const openExternal = useCallback(() => void attempt("Could not open the note", () => api.openNoteExternal(noteId)), [attempt, noteId]);
+
+  return (
+    <aside
+      aria-label="Note"
+      data-testid="note-panel"
+      className="flex h-full w-[clamp(340px,38vw,560px)] shrink-0 flex-col border-l border-line bg-surface"
+    >
+      <header className="flex h-11 shrink-0 items-center gap-1 border-b border-line px-2">
+        <IconButton label="Back" onClick={onBack} disabled={!canGoBack}>
+          <ArrowLeft className="h-4 w-4" />
+        </IconButton>
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 px-1 text-[12px] text-faint">
+          {current && (
+            <>
+              <KindIcon kind={current.kind} />
+              <span className="truncate" title={current.path}>
+                {current.id}.md
+              </span>
+            </>
+          )}
+        </div>
+        <Button size="sm" variant="ghost" icon={<ExternalLink className="h-3.5 w-3.5" />} onClick={openExternal} disabled={!current}>
+          Open in editor
+        </Button>
+        <IconButton label="Close note (Esc)" onClick={onClose}>
+          <X className="h-4 w-4" />
+        </IconButton>
+      </header>
+
+      <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto">
+        {error ? (
+          <div className="p-6 text-muted">
+            <p className="font-medium text-fg">This note could not be loaded.</p>
+            <p className="mt-1 break-words">{error}</p>
+          </div>
+        ) : !current ? (
+          <div className="flex items-center gap-2 p-6 text-muted">{loading && <Spinner />} Loading…</div>
+        ) : (
+          <article className="animate-fade px-6 pt-5 pb-10" data-note-id={current.id}>
+            <h1 className="text-[22px] leading-tight font-semibold tracking-[-0.015em] text-balance break-words" data-testid="note-title">
+              {current.title}
+            </h1>
+            <NoteMeta note={current} />
+            <div className="mt-5">
+              <Markdown markdown={noteBody(current.markdown, current.title)} links={current.links} onOpenNote={onOpenNote} />
+            </div>
+
+            <RefList title="Links" refs={current.links} onOpenNote={onOpenNote} empty="This note does not link to other notes yet." testid="note-links" />
+            <RefList title="Backlinks" refs={current.backlinks} onOpenNote={onOpenNote} empty="No other notes link here yet." testid="note-backlinks" />
+
+            <section className="mt-7">
+              <SectionLabel>Flashcards{current.cards.length > 0 && <span className="ml-1.5 font-normal tracking-normal normal-case">{current.cards.length}</span>}</SectionLabel>
+              {current.cards.length === 0 ? (
+                <p className="mt-2 text-muted">{current.kind === "source" ? "Cards live on the concept notes written from this source." : "No flashcards for this note."}</p>
+              ) : (
+                <ul className="mt-2 flex flex-col gap-1.5">
+                  {current.cards.map((c) => (
+                    <CardRow key={c.id} card={c} />
+                  ))}
+                </ul>
+              )}
+            </section>
+          </article>
+        )}
+      </div>
+    </aside>
+  );
+}
+
+function NoteMeta({ note }: { note: Note }) {
+  const fm = note.frontmatter;
+  const tags = Array.isArray(fm.tags) ? fm.tags.filter((t): t is string => typeof t === "string") : [];
+  const url = typeof fm.url === "string" ? fm.url : null;
+  const doc = typeof fm.document === "string" ? fm.document : null;
+  const captured = typeof fm.captured === "string" ? fm.captured : typeof fm.created === "string" ? fm.created : null;
+  const due = note.cards.filter((c) => dueLabel(c) === "due").length;
+  return (
+    <div className="mt-2.5 flex flex-wrap items-center gap-x-2 gap-y-1.5 text-[12px] text-muted">
+      <span className="capitalize">{note.kind}</span>
+      {captured && <span className="text-faint">· {captured}</span>}
+      {url && (
+        <a href={url} target="_blank" rel="noreferrer noopener" className="max-w-[16rem] truncate text-accent hover:underline" title={url}>
+          {hostOf(url) ?? url}
+        </a>
+      )}
+      {doc && (
+        <span className="max-w-[16rem] truncate" title={doc}>
+          {fileName(doc)}
+        </span>
+      )}
+      {due > 0 && <Pill tone="danger">{plural(due, "card")} due</Pill>}
+      {tags.map((t) => (
+        <Pill key={t}>#{t}</Pill>
+      ))}
+    </div>
+  );
+}
+
+function RefList({ title, refs, onOpenNote, empty, testid }: { title: string; refs: NoteRef[]; onOpenNote: (id: string) => void; empty: string; testid: string }) {
+  return (
+    <section className="mt-7" data-testid={testid}>
+      <SectionLabel>
+        {title}
+        {refs.length > 0 && <span className="ml-1.5 font-normal tracking-normal normal-case">{refs.length}</span>}
+      </SectionLabel>
+      {refs.length === 0 ? (
+        <p className="mt-2 text-muted">{empty}</p>
+      ) : (
+        <div className="mt-2 flex flex-wrap gap-1.5">
+          {refs.map((r) => (
+            <button
+              key={r.id}
+              type="button"
+              onClick={() => onOpenNote(r.id)}
+              title={r.title}
+              data-ref={r.id}
+              className="inline-flex h-6 max-w-full items-center gap-1.5 rounded-md border border-line bg-raised px-2 text-[12px] text-fg transition-colors hover:border-line-strong hover:bg-hover"
+            >
+              <KindIcon kind={r.id.startsWith("sources/") ? "source" : r.id.startsWith("concepts/") ? "concept" : "other"} className="h-3 w-3" />
+              <span className="truncate">{r.title}</span>
+            </button>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function CardRow({ card }: { card: Card }) {
+  const [open, setOpen] = useState(false);
+  const label = dueLabel(card);
+  return (
+    <li className="rounded-lg border border-line bg-bg">
+      <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open} className="flex w-full items-start gap-3 px-3 py-2 text-left">
+        <span className="min-w-0 flex-1 text-[13px] leading-snug text-fg">{card.question}</span>
+        <Pill tone={label === "due" ? "danger" : label === "new" ? "accent" : "neutral"} className="mt-px">
+          {label}
+        </Pill>
+      </button>
+      {open && <p className="animate-fade border-t border-line px-3 py-2 text-[13px] leading-snug text-muted">{card.answer}</p>}
+    </li>
+  );
+}

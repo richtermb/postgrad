@@ -11,6 +11,14 @@ material sticks.
 
 This project is under development. Nothing here has been released.
 
+![The graph view with a note open](docs/screenshots/graph.png)
+
+| Review | Inbox |
+| --- | --- |
+| ![A flashcard review](docs/screenshots/review.png) | ![The capture inbox](docs/screenshots/inbox.png) |
+
+The screenshots show built-in sample data.
+
 ## How it works
 
 1. **Capture.** Shake the mouse for about two seconds over what you are
@@ -56,12 +64,7 @@ macOS permissions:
 
 ## Building
 
-<!-- TODO(verify): the Tauri shell is still being written. These are the expected commands and have not been confirmed. -->
-
-The desktop shell is not finished, so these commands are the expected ones and
-are not confirmed yet.
-
-Run the app in development:
+On a Mac, from the repository root:
 
 ```sh
 cd apps/postgrad
@@ -69,13 +72,37 @@ bun install
 bun run tauri dev
 ```
 
-Build a release bundle:
+That runs the app in development mode. To build a standalone app bundle
+(`postgrad.app` and a `.dmg`, under `target/release/bundle/`):
 
 ```sh
 cd apps/postgrad
 bun install
 bun run tauri build
 ```
+
+The build is unsigned. The interface can also be run on its own in a browser,
+against built-in sample data, with `bun run dev` (http://localhost:1420).
+
+### First run
+
+1. Open postgrad and go to Settings. Grant **Screen Recording** when asked,
+   then quit and reopen postgrad (macOS applies that permission on restart).
+   Granting **Accessibility** is optional and adds the window title, URL and
+   text to each capture.
+2. Check that Settings shows a detected agent (`claude` or `codex`).
+3. Open something to read, and shake the mouse side to side for about two
+   seconds. You should hear a sound and see the capture appear in the Inbox;
+   the agent then writes the notes, and they appear in the graph.
+
+Closing the window keeps postgrad running in the menu bar so it can keep
+listening for the shake. Quit from the menu bar icon.
+
+### Status
+
+The Rust and frontend test suites pass, and the macOS code type-checks, but as
+of this writing the app has not been run on a Mac and the agent runner has not
+been run against the real `claude` or `codex` CLIs.
 
 ## Repository layout
 
