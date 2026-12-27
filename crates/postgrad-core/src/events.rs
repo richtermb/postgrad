@@ -6,6 +6,7 @@ use serde::Serialize;
 use crate::agent::AgentRun;
 use crate::capture::Capture;
 use crate::settings::Settings;
+use crate::tutor::{TutorMessage, TutorSession};
 
 /// Everything the UI needs to hear about without polling.
 ///
@@ -32,6 +33,22 @@ pub enum Event {
     /// Notes or cards on disk changed: refetch graph, notes and due cards.
     VaultChanged,
     SettingsChanged(Settings),
+    /// A tutor session was created or changed (status, skill map, error).
+    TutorSessionUpdated(TutorSession),
+    /// The tutor's message in progress. `text` is everything written so far
+    /// (not an increment), without the skill map block; the finished message
+    /// arrives as `TutorMessageAdded` with the same `message_id`.
+    TutorDelta {
+        session_id: String,
+        message_id: String,
+        text: String,
+    },
+    /// A message of a tutor session is final: the user's as soon as it is
+    /// sent, the tutor's when its turn ends.
+    TutorMessageAdded {
+        session_id: String,
+        message: TutorMessage,
+    },
 }
 
 type Listener = Arc<dyn Fn(&Event) + Send + Sync>;
@@ -101,5 +118,16 @@ mod tests {
         assert_eq!(json["payload"]["runId"], "r1");
         let json = serde_json::to_value(Event::VaultChanged).unwrap();
         assert_eq!(json["type"], "vaultChanged");
+        let json = serde_json::to_value(Event::TutorDelta {
+            session_id: "s1".into(),
+            message_id: "m1".into(),
+            text: "What".into(),
+        })
+        .unwrap();
+        assert_eq!(json["type"], "tutorDelta");
+        assert_eq!(
+            json["payload"],
+            serde_json::json!({ "sessionId": "s1", "messageId": "m1", "text": "What" })
+        );
     }
 }

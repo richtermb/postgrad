@@ -48,6 +48,8 @@ export type GraphNode = {
   cardCount: number;
   dueCards: number;
   degree: number;
+  /** 0–5: the highest level any tutor session recorded for this note; null if never tutored. */
+  mastery: number | null;
 };
 export type GraphEdge = { source: string; target: string };
 export type Graph = { nodes: GraphNode[]; edges: GraphEdge[] };
@@ -79,6 +81,8 @@ export type Note = {
   links: NoteRef[];
   backlinks: NoteRef[];
   cards: Card[];
+  /** 0–5: the highest level any tutor session recorded for this note; null if never tutored. */
+  mastery: number | null;
 };
 
 export type ReviewStats = {
@@ -105,17 +109,53 @@ export type AgentRun = {
 
 export type SearchHit = { id: string; title: string; kind: string; snippet: string };
 
+// ── Tutor ───────────────────────────────────────────────────────────────────────────────
+
+/** One subskill of a tutor session. `level` is 0–5; `note` is a vault note id or null. */
+export type TutorSkill = { name: string; level: number; note: string | null; focus: boolean };
+
+export type TutorStatus = "idle" | "thinking" | "failed";
+
+export type TutorSession = {
+  id: string;
+  title: string;
+  topic: string;
+  noteIds: string[];
+  agent: AgentKind;
+  createdAt: string;
+  updatedAt: string;
+  status: TutorStatus;
+  targetLevel: number;
+  skills: TutorSkill[];
+  /** 0..1 */
+  overall: number;
+  completed: boolean;
+  error: string | null;
+};
+
+export type TutorMessage = { id: string; role: "user" | "tutor"; /** Markdown */ text: string; createdAt: string };
+
+export type TutorStartArgs = { topic: string | null; noteIds: string[]; targetLevel: number | null };
+
+export type NoticeAction = "grantScreenRecording";
+
 export type EventMap = {
   "capture:created": Capture;
   "capture:updated": Capture;
   "capture:deleted": { id: string };
-  "capture:notice": { kind: string; message: string };
+  "capture:notice": { kind: string; message: string; action?: NoticeAction | null };
   "settings:changed": Settings;
   "agent:run": AgentRun;
   "agent:log": { runId: string; line: string };
   "vault:changed": null;
   "shake:progress": { progress: number };
   "shake:triggered": null;
+  /** Any change of a session's status, skills or completion. */
+  "tutor:session": TutorSession;
+  /** `text` is the cumulative text so far of the tutor message being generated: replace, don't append. */
+  "tutor:delta": { sessionId: string; messageId: string; text: string };
+  /** A final message (user or tutor). Supersedes any in-progress delta with the same message id. */
+  "tutor:message": { sessionId: string; message: TutorMessage };
 };
 export type EventName = keyof EventMap;
 
@@ -142,6 +182,17 @@ export interface Backend {
   listDueCards(limit: number): Promise<Card[]>;
   gradeCard(cardId: string, rating: Rating): Promise<Card>;
   getReviewStats(): Promise<ReviewStats>;
+  /** Newest first. */
+  tutorListSessions(): Promise<TutorSession[]>;
+  /** Returns at once with status "thinking"; the tutor's first message arrives by events. */
+  tutorStart(args: TutorStartArgs): Promise<TutorSession>;
+  tutorGetSession(id: string): Promise<{ session: TutorSession; messages: TutorMessage[] }>;
+  /** Resolves with the user's message; the reply arrives by events. Rejects while a turn is running. */
+  tutorSend(id: string, text: string): Promise<TutorMessage>;
+  tutorCancel(id: string): Promise<void>;
+  tutorDeleteSession(id: string): Promise<void>;
+  /** Quit and reopen the app (macOS applies a Screen Recording grant only after a restart). */
+  restartApp(): Promise<void>;
   /** Subscribe to a backend event. Returns an unsubscribe function. */
   on<E extends EventName>(event: E, handler: (payload: EventMap[E]) => void): () => void;
   /** A URL usable in <img src> for a capture's screenshot, or null if it has none. */

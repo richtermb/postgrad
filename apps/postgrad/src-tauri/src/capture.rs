@@ -151,6 +151,30 @@ pub fn display_title(capture: &Capture) -> &str {
         .unwrap_or("Untitled capture")
 }
 
+/// Shown in the app (with a button, see `NoticeKind::action`) when a capture
+/// was saved without its screenshot for lack of the permission.
+pub const NO_SCREEN_RECORDING_NOTICE: &str =
+    "Saved without a screenshot, because postgrad is not allowed to record the screen yet. \
+     Allow it under Screen Recording in System Settings, then restart postgrad.";
+
+/// The text of the system notification for a stored capture. `problem` is
+/// why it has no screenshot, when it has none and that is worth saying.
+pub fn saved_notification(capture: &Capture, problem: Option<NoticeKind>) -> String {
+    let title = display_title(capture);
+    match problem {
+        Some(NoticeKind::NoScreenRecording) => format!(
+            "Saved \u{201c}{title}\u{201d}, but without a screenshot: postgrad is not allowed to \
+             record the screen yet. Open postgrad and follow the Screen Recording notice there: \
+             switch postgrad on in the list that opens, then restart postgrad."
+        ),
+        Some(_) => format!(
+            "Saved \u{201c}{title}\u{201d}, but the screenshot could not be taken. \
+             Open postgrad to see why."
+        ),
+        None => format!("Saved: {title}"),
+    }
+}
+
 enum Walk {
     Hints(Hints),
     Excluded,
@@ -256,9 +280,7 @@ fn screenshot(
     if !platform::screen_recording_granted() {
         return Err(Some((
             NoticeKind::NoScreenRecording,
-            "Saved without a screenshot: allow Screen Recording for postgrad in System Settings \
-             (restart postgrad after granting it)."
-                .into(),
+            NO_SCREEN_RECORDING_NOTICE.into(),
         )));
     }
     let rect = choose_capture_rect(hints.window, &monitor_rects(app), cursor_points(app));
@@ -383,10 +405,9 @@ pub fn capture(app: &AppHandle, trigger: Trigger) -> Result<Capture, CaptureErro
     };
 
     platform::play_capture_sound();
-    let mut message = format!("Saved: {}", display_title(&capture));
+    let message = saved_notification(&capture, notice.as_ref().map(|(kind, _)| *kind));
     if let Some((kind, text)) = notice {
         emit_notice(app, kind, text);
-        message.push_str(" (no screenshot)");
     }
     notify(app, &message);
     Ok(capture)
@@ -483,6 +504,32 @@ mod tests {
         assert_eq!(display_title(&capture), "Safari");
         capture.app.clear();
         assert_eq!(display_title(&capture), "Untitled capture");
+    }
+
+    #[test]
+    fn saved_notification_says_what_to_do_about_a_missing_screenshot() {
+        let capture = Capture {
+            id: "c".into(),
+            captured_at: "2026-01-01T00:00:00Z".into(),
+            title: "Entropy".into(),
+            app: "Safari".into(),
+            url: None,
+            document_path: None,
+            screenshot_path: None,
+            chars: 0,
+            status: CaptureStatus::Pending,
+            error: None,
+        };
+        assert_eq!(saved_notification(&capture, None), "Saved: Entropy");
+        let text = saved_notification(&capture, Some(NoticeKind::NoScreenRecording));
+        assert!(text.starts_with("Saved \u{201c}Entropy\u{201d}, but without a screenshot"));
+        for step in ["Open postgrad", "switch postgrad on", "restart postgrad"] {
+            assert!(text.contains(step), "{step}: {text}");
+        }
+        let text = saved_notification(&capture, Some(NoticeKind::ScreenshotFailed));
+        assert!(text.contains("could not be taken"));
+        assert!(!text.contains("Screen Recording"));
+        assert!(NO_SCREEN_RECORDING_NOTICE.contains("Screen Recording"));
     }
 
     #[test]

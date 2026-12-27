@@ -355,14 +355,298 @@ async function run() {
     await sc.waitForSelector('[data-agent="Codex"][data-found="false"]');
     await shot(sc, `24-no-agent-settings-${theme}`);
 
+    // ── Tutor ────────────────────────────────────────────────────────────────────────
+    const STRONG = "I think it is because the institutions built for a small city could not cope with an empire, its wealth and the armies that came with it.";
+    const tutorCount = (pg) => pg.locator("[data-testid=tutor-conversation] [data-role=tutor][data-message]").count();
+    const lastTutor = (pg) => pg.locator("[data-testid=tutor-conversation] [data-role=tutor][data-message]").last().innerText();
+    const waitReply = async (pg, before) => {
+      await pg.waitForFunction((n) => document.querySelectorAll("[data-testid=tutor-conversation] [data-role=tutor][data-message]").length > n, before, { timeout: 30000 });
+      await pg.waitForSelector('[data-testid=tutor-conversation][data-status="idle"]');
+    };
+    const say = async (pg, text) => {
+      const before = await tutorCount(pg);
+      await pg.locator("[data-testid=tutor-input]").fill(text);
+      await pg.keyboard.press("Enter");
+      await waitReply(pg, before);
+    };
+    const skillLevels = (pg) => pg.locator("[data-skill]").evaluateAll((els) => els.map((e) => Number(e.dataset.level)));
+
+    const tp = await newPage(theme);
+    await open(tp, "#/tutor");
+    // seeded: one session in progress (shown first), one completed
+    await tp.waitForSelector("[data-testid=tutor-conversation] [data-role=tutor][data-message]");
+    assert((await tp.locator("[data-session]").count()) === 2, "two seeded tutor sessions");
+    assert((await tp.locator('[data-session][data-completed="true"] [data-testid=session-mastered]').count()) === 1, "completed session is marked mastered in the list");
+    assert((await tp.locator("[data-testid=tutor-title]").innerText()) === "Entropy and information", "the newest session opens by default");
+    assert((await tp.locator("[data-skill]").count()) === 7, "skill map lists the subskills");
+    assert((await tp.locator("[data-testid=target-marker]").count()) === 7, "every subskill shows the target marker");
+    assert((await tp.locator('[data-skill][data-focus="true"]').count()) === 1, "exactly one subskill is the current focus");
+    assert(/^\d+%$/.test(await tp.locator("[data-testid=skill-map-overall]").innerText()), "overall percentage shown");
+    assert((await tp.locator("[data-testid=tutor-conversation] .wikilink").count()) > 3, "tutor messages render wikilinks");
+    assert((await tp.locator("[data-testid=tutor-scroll]").evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight)) < 4, "conversation opens at the latest message");
+    await tp.waitForTimeout(300);
+    await shot(tp, `30-tutor-session-${theme}`);
+
+    // start a session from the Tutor screen: topic + searched note + a quick pick
+    await tp.locator("[data-testid=new-session]").click();
+    await tp.waitForSelector("[data-testid=tutor-new]");
+    assert(await tp.locator("[data-testid=tutor-start]").isDisabled(), "cannot start with nothing to study");
+    await tp.locator("[data-testid=tutor-topic]").fill("Why the Roman Republic fell");
+    await tp.locator('[data-pick="hub:concepts/roman-republic"]').click();
+    const pickedHub = await tp.locator("[data-picked]").count();
+    assert(pickedHub >= 5, `a concept quick pick adds it with its neighbours (${pickedHub})`);
+    await tp.locator("[data-testid=tutor-note-search]").fill("hannibal");
+    await tp.waitForSelector('[data-add="concepts/hannibal"]');
+    await shot(tp, `31-tutor-new-session-${theme}`);
+    await tp.locator('[data-add="concepts/hannibal"]').click();
+    assert((await tp.locator("[data-picked]").count()) === pickedHub + 1, "a searched note is added");
+    await tp.locator('[data-pick="tag:rome"]').click();
+    assert((await tp.locator("[data-picked]").count()) > pickedHub + 1, "a tag quick pick adds its notes");
+    await tp.locator("[data-testid=tutor-start]").click();
+    await tp.waitForSelector("[data-testid=tutor-thinking]");
+    assert(tp.url().includes("#/tutor?session="), "route points at the new session");
+    assert(await tp.locator("[data-testid=tutor-input]").isDisabled(), "composer is disabled while the tutor is thinking");
+    assert((await tp.locator("[data-testid=tutor-badge]").count()) === 1, "rail shows the tutor is working");
+    await shot(tp, `32-tutor-thinking-${theme}`);
+    // live stream: the in-progress message grows
+    await tp.waitForFunction(() => (document.querySelector("[data-testid=tutor-draft]")?.textContent ?? "").length > 150);
+    const midLen = await tp.locator("[data-testid=tutor-draft]").evaluate((el) => el.textContent.length);
+    assert((await tp.locator("[data-testid=tutor-stop]").count()) === 1, "Stop is offered while streaming");
+    await shot(tp, `33-tutor-streaming-${theme}`);
+    await waitReply(tp, 0);
+    assert((await tp.locator("[data-testid=tutor-draft]").count()) === 0, "the draft is replaced by the final message");
+    assert((await tutorCount(tp)) === 1, "one tutor message, not two");
+    const opening = await lastTutor(tp);
+    assert(opening.length > midLen && opening.includes("Diagnostic 1 of 5"), "first message opens the diagnostic");
+    assert((await tp.locator("[data-testid=tutor-title]").innerText()) === "Why the Roman Republic fell", "session is titled by its topic");
+    assert((await skillLevels(tp)).every((l) => l === 0), "all subskills start at level 0");
+
+    // Shift+Enter makes a new line, Enter sends
+    const input = tp.locator("[data-testid=tutor-input]");
+    await input.fill("Two consuls, elected each year,");
+    await tp.keyboard.press("Shift+Enter");
+    await tp.keyboard.type("each able to veto the other; the Senate steered policy and the assemblies passed laws and elected magistrates.");
+    assert((await input.inputValue()).includes("\n"), "Shift+Enter inserts a new line");
+    assert((await tp.locator('[data-role="user"]').count()) === 0, "Shift+Enter does not send");
+    await tp.keyboard.press("Enter");
+    await waitReply(tp, 1);
+    assert((await input.inputValue()) === "", "composer is cleared after sending");
+    assert((await tp.locator('[data-role="user"]').count()) === 1, "the user's message is shown once");
+    // the rest of the diagnostic: a short "don't know", then real answers
+    await say(tp, "I don't know");
+    await say(tp, STRONG);
+    await say(tp, "Something about the army, I think.");
+    await say(tp, STRONG);
+    assert((await lastTutor(tp)).includes("That's the diagnostic"), "diagnostic ends after five questions");
+    const placed = await skillLevels(tp);
+    assert(new Set(placed).size >= 3 && placed.every((l) => l >= 1), `diagnostic places the subskills at different levels (${placed})`);
+    assert((await tp.locator('[data-skill][data-change="up"]').count()) >= 5, "level changes are highlighted");
+    await shot(tp, `34-tutor-diagnostic-done-${theme}`);
+
+    // teaching: a substantive answer raises the focused subskill by one
+    const focusBefore = await tp.locator('[data-skill][data-focus="true"]').getAttribute("data-skill");
+    const levelBefore = Number(await tp.locator('[data-skill][data-focus="true"]').getAttribute("data-level"));
+    const overallBefore = await tp.locator("[data-testid=skill-map-overall]").innerText();
+    await say(tp, STRONG);
+    const levelAfter = Number(await tp.locator(`[data-skill="${focusBefore}"]`).getAttribute("data-level"));
+    assert(levelAfter === levelBefore + 1, `a good answer raises the level by one (${levelBefore} → ${levelAfter})`);
+    assert((await tp.locator(`[data-skill="${focusBefore}"] [data-testid=level-change]`).innerText()).replace(/\s+/g, " ").includes(`${levelBefore} → ${levelAfter}`), "the change is spelled out on the row");
+    assert((await tp.locator("[data-testid=skill-map-overall]").innerText()) !== overallBefore, "overall percentage moves");
+    await shot(tp, `35-tutor-level-up-${theme}`);
+
+    // a surprise re-test answered badly lowers a level
+    for (let i = 0; i < 8 && !(await lastTutor(tp)).includes("Before we go on"); i++) await say(tp, STRONG);
+    assert((await lastTutor(tp)).includes("Before we go on"), "the tutor re-tests an earlier subskill");
+    const reviewed = await tp.locator('[data-skill][data-focus="true"]').getAttribute("data-skill");
+    const reviewedLevel = Number(await tp.locator(`[data-skill="${reviewed}"]`).getAttribute("data-level"));
+    await say(tp, "I don't remember");
+    await tp.waitForSelector(`[data-skill="${reviewed}"][data-change="down"]`);
+    assert(Number(await tp.locator(`[data-skill="${reviewed}"]`).getAttribute("data-level")) === reviewedLevel - 1, "a failed review lowers the level");
+    await shot(tp, `36-tutor-level-down-${theme}`);
+
+    // quick action chip
+    const usersBefore = await tp.locator('[data-role="user"]').count();
+    let n = await tutorCount(tp);
+    await tp.locator('[data-quick="Show progress"]').click();
+    await waitReply(tp, n);
+    assert((await tp.locator('[data-role="user"]').last().innerText()) === "Show progress" && (await tp.locator('[data-role="user"]').count()) === usersBefore + 1, "the chip sends its phrase");
+    assert(/You are \d+% of the way/.test(await lastTutor(tp)), "the tutor reports progress");
+    await shot(tp, `37-tutor-show-progress-${theme}`);
+
+    // scrolling up while a reply streams is respected; "Latest" jumps back
+    n = await tutorCount(tp);
+    await tp.locator('[data-quick="Harder"]').click();
+    await tp.waitForSelector("[data-testid=tutor-draft]");
+    await tp.locator("[data-testid=tutor-scroll]").evaluate((el) => (el.scrollTop = 0));
+    await waitReply(tp, n);
+    assert((await tp.locator("[data-testid=tutor-scroll]").evaluate((el) => el.scrollTop)) < 5, "auto-scroll does not fight a reader who scrolled up");
+    await tp.locator("[data-testid=tutor-jump]").click();
+    assert((await tp.locator("[data-testid=tutor-scroll]").evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight)) < 4, "Latest jumps to the newest message");
+
+    // stop a reply mid-stream, then ask again
+    n = await tutorCount(tp);
+    await tp.locator('[data-quick="Easier"]').click();
+    await tp.waitForFunction(() => (document.querySelector("[data-testid=tutor-draft]")?.textContent ?? "").length > 20);
+    await tp.locator("[data-testid=tutor-stop]").click();
+    await tp.waitForSelector("[data-testid=tutor-stopped]");
+    assert((await tp.locator("[data-testid=tutor-draft]").count()) === 0 && (await tutorCount(tp)) === n, "a stopped reply leaves no partial message");
+    assert(!(await tp.locator("[data-testid=tutor-input]").isDisabled()), "composer is usable again after Stop");
+    await tp.waitForTimeout(200);
+    await shot(tp, `38-tutor-stopped-${theme}`);
+    await tp.locator("[data-testid=tutor-resume]").click();
+    await waitReply(tp, n);
+    assert((await tp.locator("[data-testid=tutor-stopped]").count()) === 0, "asking again gets the reply");
+    assert((await tp.locator('[data-role="user"]').filter({ hasText: /^Easier$/ }).count()) === 1, "the resent message is not shown twice");
+
+    // a wikilink in a tutor message opens the note beside the conversation; the skill map folds away
+    await tp.locator("[data-testid=tutor-conversation] [data-role=tutor] .wikilink").last().click();
+    await tp.waitForSelector("[data-testid=note-title]");
+    assert(tp.url().includes("#/tutor?session=") && tp.url().includes("note="), "the note opens on the Tutor screen");
+    await tp.locator("[data-testid=skill-map-toggle]").click();
+    await tp.waitForSelector("[data-testid=skill-map-drawer]");
+    await tp.waitForTimeout(300);
+    await shot(tp, `39-tutor-note-and-skill-drawer-${theme}`);
+    await tp.locator('button[aria-label="Close skill map"]').click();
+    await tp.locator('button[aria-label="Close note (Esc)"]').click();
+    await tp.waitForSelector("[data-testid=note-panel]", { state: "detached" });
+    // a subskill links to its note
+    await tp.locator("[data-skill] button").first().click();
+    await tp.waitForSelector("[data-testid=note-title]");
+    await tp.locator('button[aria-label="Close note (Esc)"]').click();
+
+    // the completed session
+    await tp.locator('[data-session][data-completed="true"]').click();
+    await tp.waitForSelector('[data-testid=tutor-conversation][data-completed="true"]');
+    await tp.waitForSelector("[data-testid=tutor-completed]");
+    assert((await tp.locator("[data-testid=skill-map-mastered]").count()) === 1, "skill map shows the mastered state");
+    assert((await skillLevels(tp)).every((l) => l === 4), "every subskill of the completed session is at the target");
+    await tp.waitForTimeout(300);
+    await shot(tp, `40-tutor-completed-${theme}`);
+
+    // "Teach me this" from a note on the graph
+    await open(tp, "#/graph?note=concepts%2Fshannon-entropy");
+    await waitGraph(tp, 2200);
+    await waitTitle(tp, "Shannon entropy");
+    assert((await tp.locator("[data-testid=note-panel] [data-testid=mastery-chip]").getAttribute("data-level")) !== null, "note header shows the mastery chip");
+    await shot(tp, `41-note-teach-me-${theme}`);
+    await tp.locator("[data-testid=teach-me]").click();
+    await tp.waitForSelector("[data-testid=tutor-conversation]");
+    assert(tp.url().includes("#/tutor?session=") && !tp.url().includes("note="), "Teach me this navigates to the new session");
+    await waitReply(tp, 0);
+    assert((await tp.locator("[data-testid=tutor-title]").innerText()) === "Shannon entropy", "the session is about the note");
+    const taught = await tp.locator("[data-skill]").evaluateAll((els) => els.map((e) => e.dataset.skill));
+    assert(taught[0] === "Shannon entropy" && taught.length >= 4 && taught.includes("Information theory"), `it covers the note and its linked concepts (${taught})`);
+    assert((await tp.locator("[data-session]").count()) === 4, "the new session is in the list");
+    await shot(tp, `42-tutor-from-note-${theme}`);
+    // delete it again (two clicks)
+    await tp.locator("[data-testid=tutor-delete]").click();
+    await tp.locator("[data-testid=tutor-delete-confirm]").click();
+    await tp.waitForFunction(() => document.querySelectorAll("[data-session]").length === 3);
+
+    // mastery on the graph
+    await tp.locator("[data-nav=graph]").click();
+    await waitGraph(tp, 1500);
+    await tp.locator("[data-testid=tag-filter]").selectOption("rome");
+    await tp.locator("[data-testid=graph-fit]").click();
+    await tp.waitForTimeout(1300);
+    assert((await tp.locator("[data-testid=mastery-legend]").count()) === 1, "graph legend explains the mastery arc");
+    const masteries = await tp.evaluate(async () => (await window.__postgradMock.getGraph()).nodes.filter((x) => x.mastery !== null).length);
+    assert(masteries >= 15, `tutor levels reach the graph as mastery (${masteries} notes)`);
+    await tp.mouse.move(700, 880);
+    await shot(tp, `43-graph-mastery-${theme}`);
+    p = await nodePos(tp, "concepts/julius-caesar");
+    await tp.mouse.move(p.x, p.y);
+    await tp.getByText("mastery 4/5").waitFor();
+    await tp.context().close();
+
+    // a failed turn, and Retry
+    const tf = await newPage(theme);
+    await open(tf, "#/tutor?session=new", "?mock=tutor-fail");
+    await tf.locator("[data-testid=tutor-topic]").fill("How tides work");
+    await tf.keyboard.press("Enter");
+    await tf.waitForSelector("[data-testid=tutor-error]");
+    assert((await tf.locator("[data-testid=tutor-error]").innerText()).includes("exited before replying"), "the agent's error is shown inline");
+    assert((await tf.locator("[data-testid=tutor-retry]").innerText()).includes("begin the session"), "a failed first turn offers to begin again");
+    assert((await tf.locator('[data-session][data-status="failed"]').count()) === 1, "the list marks the failed session");
+    await tf.waitForTimeout(200);
+    await shot(tf, `44-tutor-failed-${theme}`);
+    await tf.locator("[data-testid=tutor-retry]").click();
+    await waitReply(tf, 0);
+    assert((await tf.locator("[data-testid=tutor-error]").count()) === 0, "the error clears once the retry works");
+    assert((await tf.locator("[data-skill]").count()) === 4, "a free-text topic gets generic subskills");
+    // a later turn fails too: Retry resends the same answer, shown once
+    await tf.locator("[data-testid=tutor-input]").fill("The Moon's gravity pulls the ocean into two bulges.");
+    await tf.keyboard.press("Enter");
+    await tf.waitForSelector("[data-testid=tutor-error]");
+    await shot(tf, `45-tutor-failed-midway-${theme}`);
+    await tf.locator("[data-testid=tutor-retry]").click();
+    await waitReply(tf, 1);
+    assert((await tf.locator('[data-role="user"]').filter({ hasText: "two bulges" }).count()) === 1, "the retried answer appears once");
+    assert((await lastTutor(tf)).includes("Diagnostic 2 of 3"), "the conversation carries on after the retry");
+
+    // no agent: explained, existing sessions readable, nothing can be sent
+    await open(tf, "#/tutor", "?mock=no-agent");
+    await tf.waitForSelector("[data-testid=tutor-no-agent]");
+    await tf.waitForSelector("[data-testid=tutor-conversation] [data-role=tutor][data-message]");
+    assert(await tf.locator("[data-testid=tutor-input]").isDisabled(), "cannot answer without an agent");
+    await shot(tf, `46-tutor-no-agent-${theme}`);
+    await tf.locator("[data-testid=new-session]").click();
+    await tf.locator("[data-testid=tutor-topic]").fill("Anything");
+    assert(await tf.locator("[data-testid=tutor-start]").isDisabled(), "cannot start a session without an agent");
+    // empty vault: the start form, topic only
+    await open(tf, "#/tutor", "?mock=empty");
+    await tf.waitForSelector("[data-testid=tutor-new]");
+    await tf.getByText("Your vault has no notes yet").waitFor();
+    await shot(tf, `47-tutor-empty-${theme}`);
+    await tf.context().close();
+
+    // ── Screen Recording: banner → Grant access → Restart ────────────────────────────
+    const pm = await newPage(theme);
+    await open(pm, "#/graph", "?mock=no-permission");
+    await waitGraph(pm, 1500);
+    await pm.waitForSelector('[data-testid=sr-banner][data-step="grant"]');
+    assert((await pm.locator("[data-testid=sr-banner-text]").innerText()).startsWith("Screen Recording permission is not granted yet"), "banner explains the missing permission");
+    await shot(pm, `48-permission-banner-${theme}`);
+    // a capture reports it too, in a toast that stays and carries the same button
+    await pm.locator("[data-testid=rail-capture]").click();
+    await pm.waitForSelector('[data-testid=toast][data-fix="grantScreenRecording"] [data-testid=sr-grant]');
+    await pm.waitForTimeout(9000);
+    assert((await pm.locator('[data-testid=toast][data-fix="grantScreenRecording"]').count()) === 1, "a toast with an action stays until dismissed");
+    assert((await pm.locator('[data-testid=toast]').count()) === 1, "ordinary toasts still go away");
+    await shot(pm, `49-permission-toast-${theme}`);
+    await pm.locator('[data-testid=toast] [data-testid=sr-grant]').click();
+    await pm.waitForSelector('[data-testid=sr-banner][data-step="restart"]');
+    assert((await pm.locator("[data-testid=sr-banner-text]").innerText()) === "Turn on postgrad under Screen Recording in System Settings, then restart postgrad.", "after Grant access the banner asks for the restart");
+    assert((await pm.locator('[data-testid=toast] [data-testid=sr-restart]').count()) === 1 && (await pm.locator("[data-testid=toast]").innerText()).includes("then restart postgrad"), "the toast changes in the same way");
+    assert((await pm.locator("[data-testid=sr-banner] [data-testid=sr-restart]").innerText()) === "Restart postgrad", "Restart postgrad button offered");
+    await shot(pm, `50-permission-restart-${theme}`);
+    await pm.locator('[data-testid=toast] button[aria-label="Dismiss"]').click();
+    await pm.waitForSelector("[data-testid=toast]", { state: "detached" });
+    await pm.locator("[data-nav=inbox]").click();
+    await pm.waitForSelector('[data-testid=inbox-screen] [data-testid=sr-banner][data-step="restart"]');
+    await shot(pm, `51-permission-inbox-${theme}`);
+    await pm.locator("[data-nav=settings]").click();
+    await pm.waitForSelector('[data-testid=perm-screenRecording][data-granted="false"] [data-testid=sr-restart]');
+    await pm.locator("[data-testid=perm-screenRecording]").scrollIntoViewIfNeeded();
+    assert((await pm.locator("[data-testid=perm-screenRecording]").innerText()).includes("then restart postgrad"), "Settings shows the same instruction");
+    await shot(pm, `25-no-permission-settings-${theme}`);
+    assert((await pm.locator("[data-testid=sr-banner]").count()) === 0, "the banner is only on Graph and Inbox");
+    // restart: the mock reloads the page, and the permission then reads as granted
+    await pm.locator("[data-testid=perm-screenRecording] [data-testid=sr-restart]").click();
+    await pm.waitForSelector('[data-testid=perm-screenRecording][data-granted="true"]');
+    await pm.locator("[data-nav=graph]").click();
+    await waitGraph(pm, 800);
+    assert((await pm.locator("[data-testid=sr-banner]").count()) === 0, "no banner once the permission is granted");
+    await pm.locator("[data-testid=rail-capture]").click();
+    await pm.locator('[data-testid=toast][data-tone="ok"]').waitFor();
+    assert((await pm.locator("[data-testid=toast][data-fix]").count()) === 0, "captures work without a notice after the restart");
+    await pm.context().close();
+
+    // Settings before anything was requested: one primary "Grant access" button
     await open(sc, "#/settings", "?mock=no-permission");
-    await sc.waitForSelector('[data-testid=perm-screenRecording][data-granted="false"]');
+    await sc.waitForSelector('[data-testid=perm-screenRecording][data-granted="false"] [data-testid=sr-grant]');
     await sc.locator("[data-testid=perm-screenRecording]").scrollIntoViewIfNeeded();
-    await shot(sc, `25-no-permission-settings-${theme}`);
-    await sc.locator("[data-testid=rail-capture]").click();
-    await sc.locator('[data-testid=toast][data-tone="error"]').waitFor();
-    await sc.locator("[data-testid=perm-screenRecording] button").click();
-    await sc.waitForSelector('[data-testid=perm-screenRecording][data-granted="true"]');
+    await shot(sc, `52-permission-settings-grant-${theme}`);
     await sc.context().close();
 
     // ── Smallest supported window ────────────────────────────────────────────────────
@@ -383,11 +667,34 @@ async function run() {
     await sm.locator("[data-nav=settings]").click();
     await sm.waitForSelector("[data-testid=settings-screen]");
     await shot(sm, `29-small-settings-${theme}`);
-    for (const s of ["graph", "review", "inbox", "settings"]) {
+    await sm.locator("[data-nav=tutor]").click();
+    await sm.waitForSelector("[data-testid=tutor-conversation] [data-role=tutor][data-message]");
+    assert((await sm.locator("[data-testid=skill-map]").count()) === 0, "skill map is collapsed in a small window");
+    await sm.waitForTimeout(300);
+    await shot(sm, `53-small-tutor-${theme}`);
+    await sm.locator("[data-testid=skill-map-toggle]").click();
+    await sm.waitForSelector("[data-testid=skill-map-drawer] [data-skill]");
+    await sm.waitForTimeout(250);
+    await shot(sm, `54-small-tutor-skill-map-${theme}`);
+    const noOverflow = async (what) => {
+      const overflow = await sm.evaluate(() => {
+        const page = document.documentElement.scrollWidth > window.innerWidth || document.documentElement.scrollHeight > window.innerHeight;
+        // nothing inside the Tutor screen may be wider than its column either
+        const inner = [...document.querySelectorAll("[data-testid=tutor-screen] *")].filter((el) => el.getBoundingClientRect().right > window.innerWidth + 0.5).length;
+        return page || inner > 0;
+      });
+      assert(!overflow, `no overflow at 900×600 on ${what}`);
+    };
+    await noOverflow("tutor with the skill map open");
+    await sm.locator('button[aria-label="Close skill map"]').click();
+    await sm.locator("[data-testid=new-session]").click();
+    await sm.waitForSelector("[data-testid=tutor-new]");
+    await shot(sm, `55-small-tutor-new-${theme}`);
+    await noOverflow("the new-session form");
+    for (const s of ["graph", "review", "tutor", "inbox", "settings"]) {
       await sm.locator(`[data-nav=${s}]`).click();
       await sm.waitForTimeout(150);
-      const overflow = await sm.evaluate(() => document.documentElement.scrollWidth > window.innerWidth || document.documentElement.scrollHeight > window.innerHeight);
-      assert(!overflow, `no page overflow at 900×600 on ${s}`);
+      await noOverflow(s);
     }
     await sm.context().close();
   }

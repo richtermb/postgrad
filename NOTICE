@@ -18,3 +18,9 @@ authoritative text.
 
 postgrad is an independent project and is not affiliated with or endorsed by
 Negentropy Labs, Inc. or screenpipe.
+
+The tutor prompt in crates/postgrad-core/src/templates/tutor.md is adapted
+from the socratic-tutor skill in Jane Street's agent_skills
+(https://github.com/janestreet/agent_skills), Copyright (c) 2026 Jane Street
+Group, LLC, under the MIT License. The original skill and its licence are
+kept in crates/postgrad-core/src/templates/third-party/.

@@ -68,6 +68,21 @@ export function nodeRadius(degree: number): number {
 }
 
 /**
+ * Radii of the rings drawn around a node, in graph units, at a given zoom. From the inside out:
+ * the tutor-mastery arc, the due-cards ring, the selection ring. Each is pushed outward only
+ * by the rings that are actually present, and `outer` is where the label may start.
+ */
+export function nodeRings(n: Pick<GraphNode, "degree" | "dueCards" | "mastery">, scale: number, selected: boolean) {
+  const r = nodeRadius(n.degree);
+  const step = Math.max(1.7, 2.9 / scale);
+  let at = r;
+  const mastery = n.mastery !== null && n.mastery !== undefined ? (at += step) : null;
+  const due = n.dueCards > 0 ? (at += step) : null;
+  const selection = selected ? (at += Math.max(2, 2.8 / scale)) : null;
+  return { r, mastery, due, selection, outer: at };
+}
+
+/**
  * Label opacity as a function of zoom. Hubs get their labels first; leaves fade in as you
  * zoom further, like Obsidian's graph view.
  */

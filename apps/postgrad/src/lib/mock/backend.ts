@@ -14,9 +14,13 @@ import type {
   SearchHit,
   Settings,
   Status,
+  TutorMessage,
+  TutorSession,
 } from "../types";
+import { masteryByNote } from "../tutor";
 import { linkKey, noteBody, tokenizeWikilinks } from "../wikilinks";
 import { computeStats, dueQueue, isDue, schedule, startOfDay, type ReviewLogEntry } from "./scheduler";
+import { createTutorState, streamChunks, tutorCompleted, tutorOverall, tutorSkills, tutorTurn, type MockTutorState, type SkillSeed } from "./tutor";
 import { incomingNotes, seedNotes, type IncomingNote, type SeedNote } from "./vault";
 
 /**
@@ -25,13 +29,21 @@ import { incomingNotes, seedNotes, type IncomingNote, type SeedNote } from "./va
  * does, so every screen behaves as it will in the app.
  */
 
-export type MockScenario = "default" | "empty" | "no-agent" | "no-permission";
+export type MockScenario = "default" | "empty" | "no-agent" | "no-permission" | "tutor-fail";
+
+/** Survives a page reload, so the mock can tell that the app was "restarted" after a permission request. */
+type MockStorage = Pick<Storage, "getItem" | "setItem">;
+const SCREEN_RECORDING_REQUESTED = "postgrad.mock.screenRecordingRequested";
 
 export type MockOptions = {
   scenario?: MockScenario;
   /** Multiplier for simulated latencies and agent pacing. 0 makes everything immediate. */
   speed?: number;
   now?: () => number;
+  /** Defaults to sessionStorage when there is one. */
+  storage?: MockStorage | null;
+  /** What `restartApp` does. Defaults to reloading the page. */
+  restart?: () => void;
 };
 
 export type MockBackend = Backend & {
@@ -74,9 +86,12 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
     autoProcess: false,
     newCardsPerDay: 10,
   };
+  const storage: MockStorage | null = opts.storage !== undefined ? opts.storage : safeSessionStorage();
+  // macOS applies a Screen Recording grant only once the app has restarted. The mock mirrors
+  // that: asking for it changes nothing until the page has been reloaded (`restartApp`).
   const permissions = {
-    screenRecording: scenario !== "no-permission",
-    accessibility: scenario === "default" || scenario === "empty" ? true : false,
+    screenRecording: scenario !== "no-permission" || storage?.getItem(SCREEN_RECORDING_REQUESTED) === "1",
+    accessibility: scenario !== "no-agent" && scenario !== "no-permission",
   };
   const agents: { claude: string | null; codex: string | null } =
     scenario === "no-agent"
@@ -91,6 +106,7 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
   const reviewLog: ReviewLogEntry[] = [];
   const pastReviewDays = new Set<number>();
   const incomingPool: IncomingNote[] = [...incomingNotes];
+  const tutors = new Map<string, StoredTutor>();
   let seq = 0;
   const nextId = (prefix: string) => `${prefix}_${(t0 + ++seq).toString(36)}`;
 
@@ -294,6 +310,7 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
   function buildGraph(): Graph {
     const idx = titleIndex();
     const t = now();
+    const mastery = noteMastery();
     const edges: Graph["edges"] = [];
     const seen = new Set<string>();
     const degree = new Map<string, number>();
@@ -317,6 +334,7 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
         cardCount: own.length,
         dueCards: own.filter((c) => isDue(c, t)).length,
         degree: degree.get(n.id) ?? 0,
+        mastery: mastery.get(n.id) ?? null,
       };
     });
     return { nodes, edges };
@@ -342,6 +360,7 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
       links: outgoing(n, idx).map(ref),
       backlinks: backlinks.map(ref).sort((a, b) => a.title.localeCompare(b.title)),
       cards: clone(cards.filter((c) => c.noteId === id)),
+      mastery: noteMastery().get(id) ?? null,
     };
   }
 
@@ -550,7 +569,7 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
       app: pick?.captureApp ?? "Safari",
       url: pick ? pick.captureUrl : "https://en.wikipedia.org/wiki/Special:Random",
       documentPath: null,
-      screenshotPath: `${settings.vaultPath}/.postgrad/captures/${id}.png`,
+      screenshotPath: permissions.screenRecording ? `${settings.vaultPath}/.postgrad/captures/${id}.png` : null,
       chars: 2400 + ((captureCount * 977) % 3800),
       status: "pending",
       error: null,
@@ -567,6 +586,150 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
       }, 400 * speed);
     }
     return c;
+  }
+
+  // ── simulated tutor ───────────────────────────────────────────────────────────────────
+  type StoredTutor = {
+    session: TutorSession;
+    messages: TutorMessage[];
+    state: MockTutorState;
+    /** Turns attempted so far; the `tutor-fail` scenario fails the first and the third. */
+    attempts: number;
+    /** Bumped to abandon the turn in flight (cancel, delete). */
+    token: number;
+  };
+
+  function listTutorSessions(): TutorSession[] {
+    return [...tutors.values()].map((t) => t.session).sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+  }
+
+  function noteMastery(): Map<string, number> {
+    return masteryByNote([...tutors.values()].map((t) => t.session));
+  }
+
+  function syncTutor(st: StoredTutor) {
+    st.session.targetLevel = st.state.targetLevel;
+    st.session.skills = tutorSkills(st.state);
+    st.session.overall = tutorOverall(st.state);
+    st.session.completed = tutorCompleted(st.state);
+  }
+
+  function seedFor(n: StoredNote): SkillSeed {
+    const bank = cards.filter((c) => c.noteId === n.id).map((c) => ({ q: c.question, ref: c.answer }));
+    return { name: n.title, note: n.id, bank };
+  }
+
+  /** Decide what a session covers: the chosen notes, or notes matching a free-text topic. */
+  function tutorCurriculum(topic: string | null, ids: string[]): { title: string; topic: string; seeds: SkillSeed[]; noteIds: string[] } {
+    let chosen = ids.map((id) => notes.get(id)).filter((n): n is StoredNote => !!n);
+    if (chosen.length === 0 && topic) {
+      // Whole-word matches against titles and tags, ignoring filler words.
+      const words = new Set(topic.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length >= 4 && !/^(what|when|where|which|while|with|work|works|does|from|that|this|they|about|into|fell|fall)$/.test(w)));
+      chosen = [...notes.values()]
+        .filter((n) => n.kind === "concept" && (n.title.toLowerCase().split(/[^a-z0-9]+/).some((w) => words.has(w)) || n.tags.some((t) => words.has(t))))
+        .slice(0, 6);
+    }
+    const concepts = chosen.filter((n) => n.kind === "concept");
+    const used = (concepts.length ? concepts : chosen).slice(0, 8);
+    // A single note is too little for a session: bring in what it links to.
+    if (used.length > 0 && used.length < 4) {
+      const idx = titleIndex();
+      for (const n of [...used]) {
+        for (const o of outgoing(n, idx)) {
+          if (used.length >= 4) break;
+          if (o.kind === "concept" && !used.includes(o)) used.push(o);
+        }
+      }
+    }
+    const first = used[0];
+    const title = topic ?? first?.title ?? "Untitled";
+    return { title, topic: topic ?? used.map((n) => n.title).join(", "), seeds: used.map(seedFor), noteIds: chosen.map((n) => n.id) };
+  }
+
+  async function runTutorTurn(st: StoredTutor, userText: string | null) {
+    const id = st.session.id;
+    const token = ++st.token;
+    const live = () => st.token === token && tutors.get(id) === st;
+    Object.assign(st.session, { status: "thinking", error: null, updatedAt: iso(now()) });
+    emit("tutor:session", clone(st.session));
+    await sleep(900);
+    if (!live()) return;
+    st.attempts++;
+    if (scenario === "tutor-fail" && (st.attempts === 1 || st.attempts === 3)) {
+      const cli = st.session.agent === "claude" ? "claude" : "codex";
+      Object.assign(st.session, { status: "failed", updatedAt: iso(now()), error: `The agent exited before replying (${cli}: 529 overloaded_error — the model is temporarily overloaded). Your progress is saved.` });
+      emit("tutor:session", clone(st.session));
+      return;
+    }
+    const { reply, state } = tutorTurn(st.state, userText);
+    const messageId = nextId("tmsg");
+    for (const text of streamChunks(reply)) {
+      emit("tutor:delta", { sessionId: id, messageId, text });
+      await sleep(55);
+      if (!live()) return; // stopped mid-reply: the turn is discarded
+    }
+    st.state = state;
+    const message: TutorMessage = { id: messageId, role: "tutor", text: reply, createdAt: iso(now()) };
+    st.messages.push(message);
+    syncTutor(st);
+    Object.assign(st.session, { status: "idle", updatedAt: message.createdAt });
+    emit("tutor:message", { sessionId: id, message: clone(message) });
+    emit("tutor:session", clone(st.session));
+  }
+
+  /** Play a scripted learner against the tutor to produce a session with a real history. */
+  function seedTutor(title: string, ids: string[], agent: AgentKind, startedAgo: number, answers: ("strong" | "partial" | "weak" | string)[] | "all") {
+    const { topic, seeds, noteIds } = tutorCurriculum(null, ids);
+    let state = createTutorState(title, seeds, 4);
+    const messages: TutorMessage[] = [];
+    let at = t0 - startedAgo;
+    const say = (role: TutorMessage["role"], text: string) => {
+      at += role === "tutor" ? 9_000 : 48_000;
+      messages.push({ id: nextId("tmsg"), role, text, createdAt: iso(at) });
+    };
+    const answerFor = (kind: string): string => {
+      const refText = state.pending?.qa.ref;
+      if (kind === "strong") return refText ?? "They are one story told three ways: each idea sets up the next, and together they explain why the old arrangement could not survive its own success.";
+      if (kind === "partial") return "Something about the way it is counted, I think.";
+      if (kind === "weak") return "I don't know.";
+      return kind;
+    };
+    let turn = tutorTurn(state, null);
+    state = turn.state;
+    say("tutor", turn.reply);
+    for (let i = 0; answers === "all" ? !tutorCompleted(state) && i < 80 : i < answers.length; i++) {
+      const text = answerFor(answers === "all" ? "strong" : (answers[i] as string));
+      say("user", text);
+      turn = tutorTurn(state, text);
+      state = turn.state;
+      say("tutor", turn.reply);
+    }
+    const st: StoredTutor = {
+      session: { id: nextId("tutor"), title, topic, noteIds, agent, createdAt: iso(t0 - startedAgo), updatedAt: iso(at), status: "idle", targetLevel: 4, skills: [], overall: 0, completed: false, error: null },
+      messages,
+      state,
+      attempts: 2, // seeded sessions are past the turns the `tutor-fail` scenario fails
+      token: 0,
+    };
+    syncTutor(st);
+    tutors.set(st.session.id, st);
+  }
+
+  if (scenario !== "empty") {
+    seedTutor(
+      "The fall of the Roman Republic",
+      ["concepts/roman-republic", "concepts/gracchi-brothers", "concepts/marian-reforms", "concepts/sulla", "concepts/julius-caesar"],
+      "claude",
+      3 * DAY,
+      "all",
+    );
+    seedTutor(
+      "Entropy and information",
+      ["concepts/entropy", "concepts/second-law-of-thermodynamics", "concepts/boltzmanns-entropy-formula", "concepts/microstates-and-macrostates", "concepts/shannon-entropy", "concepts/landauers-principle", "concepts/maxwells-demon"],
+      "claude",
+      2 * HOUR,
+      ["strong", "partial", "strong", "weak", "strong", "weak", "It is the least heat you must give off to erase one bit.", "strong", "strong", "Show progress", "partial"],
+    );
   }
 
   // ── simulated mouse shake (browser only) ──────────────────────────────────────────────
@@ -628,7 +791,15 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
     getStatus: () => delay(buildStatus()),
     requestPermission: async (kind) => {
       await sleep(500);
-      permissions[kind] = true; // the real app opens System Settings; the mock just grants it
+      // The real app shows the macOS prompt and opens System Settings. Screen Recording only
+      // takes effect after a restart; Accessibility is picked up at once.
+      if (kind === "screenRecording") storage?.setItem(SCREEN_RECORDING_REQUESTED, "1");
+      else permissions[kind] = true;
+    },
+    restartApp: async () => {
+      await sleep(150);
+      if (opts.restart) opts.restart();
+      else if (typeof window !== "undefined") window.location.reload();
     },
     openVaultFolder: () => delay(undefined),
     openNoteExternal: (id) => {
@@ -637,8 +808,14 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
     },
 
     captureNow: async () => {
-      if (!permissions.screenRecording) throw new Error("Screen Recording permission is required to take a screenshot.");
       await sleep(250);
+      if (!permissions.screenRecording) {
+        emit("capture:notice", {
+          kind: "noScreenRecording",
+          message: "Screen Recording permission is not granted yet, so this capture has no screenshot.",
+          action: "grantScreenRecording",
+        });
+      }
       return clone(makeCapture());
     },
     listCaptures: () => delay(clone(captures)),
@@ -717,6 +894,71 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
     },
     getReviewStats: () => delay(computeStats(cards, reviewLog, pastReviewDays, settings.newCardsPerDay, now())),
 
+    tutorListSessions: () => delay(clone(listTutorSessions())),
+    tutorStart: async ({ topic, noteIds, targetLevel }) => {
+      await sleep(80);
+      const agent = activeAgent();
+      if (!agent) throw new Error("No agent CLI found. Install Claude Code or Codex to use the tutor.");
+      const cleanTopic = topic?.trim() || null;
+      const ids = noteIds.filter((id) => notes.has(id));
+      if (!cleanTopic && ids.length === 0) throw new Error("Choose a topic or at least one note to study.");
+      const { title, topic: topicText, seeds, noteIds: used } = tutorCurriculum(cleanTopic, ids);
+      const t = iso(now());
+      const st: StoredTutor = {
+        session: { id: nextId("tutor"), title, topic: topicText, noteIds: used, agent, createdAt: t, updatedAt: t, status: "idle", targetLevel: 4, skills: [], overall: 0, completed: false, error: null },
+        messages: [],
+        state: createTutorState(title, seeds, targetLevel),
+        attempts: 0,
+        token: 0,
+      };
+      syncTutor(st);
+      tutors.set(st.session.id, st);
+      void runTutorTurn(st, null);
+      return clone(st.session);
+    },
+    tutorGetSession: (id) => {
+      const st = tutors.get(id);
+      if (!st) return Promise.reject(new Error(`Tutor session not found: ${id}`));
+      return delay({ session: clone(st.session), messages: clone(st.messages) });
+    },
+    tutorSend: async (id, text) => {
+      await sleep(40);
+      const st = tutors.get(id);
+      if (!st) throw new Error(`Tutor session not found: ${id}`);
+      if (st.session.status === "thinking") throw new Error("The tutor is still replying. Wait for it to finish or stop it first.");
+      if (!activeAgent()) throw new Error("No agent CLI found. Install Claude Code or Codex to use the tutor.");
+      const body = text.trim();
+      if (!body) throw new Error("Write a message first.");
+      // Resending the message of a failed or stopped turn retries it rather than repeating it.
+      const last = st.messages[st.messages.length - 1];
+      let message: TutorMessage;
+      if (last && last.role === "user" && last.text === body) message = last;
+      else {
+        message = { id: nextId("tmsg"), role: "user", text: body, createdAt: iso(now()) };
+        st.messages.push(message);
+        emit("tutor:message", { sessionId: id, message: clone(message) });
+      }
+      void runTutorTurn(st, body);
+      return clone(message);
+    },
+    tutorCancel: (id) => {
+      const st = tutors.get(id);
+      if (st && st.session.status === "thinking") {
+        st.token++;
+        st.session.status = "idle";
+        st.session.updatedAt = iso(now());
+        emit("tutor:session", clone(st.session));
+      }
+      return delay(undefined);
+    },
+    tutorDeleteSession: (id) => {
+      const st = tutors.get(id);
+      if (!st) return Promise.reject(new Error(`Tutor session not found: ${id}`));
+      st.token++;
+      tutors.delete(id);
+      return delay(undefined);
+    },
+
     on(event, handler) {
       let set = listeners.get(event);
       if (!set) listeners.set(event, (set = new Set()));
@@ -728,6 +970,14 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
 
     screenshotSrc: (capture) => (capture.screenshotPath ? placeholderScreenshot(capture) : null),
   };
+}
+
+function safeSessionStorage(): MockStorage | null {
+  try {
+    return typeof sessionStorage !== "undefined" ? sessionStorage : null;
+  } catch {
+    return null;
+  }
 }
 
 function clamp(n: number, lo: number, hi: number): number {

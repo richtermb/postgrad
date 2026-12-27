@@ -103,6 +103,7 @@ pub fn run() {
             commands::set_settings,
             commands::get_status,
             commands::request_permission,
+            commands::restart_app,
             commands::open_vault_folder,
             commands::open_note_external,
             commands::capture_now,
@@ -120,6 +121,12 @@ pub fn run() {
             commands::list_due_cards,
             commands::grade_card,
             commands::get_review_stats,
+            commands::tutor_list_sessions,
+            commands::tutor_start,
+            commands::tutor_get_session,
+            commands::tutor_send,
+            commands::tutor_cancel,
+            commands::tutor_delete_session,
         ])
         .build(tauri::generate_context!())
         .expect("error while building postgrad");

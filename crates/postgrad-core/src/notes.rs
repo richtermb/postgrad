@@ -39,6 +39,10 @@ pub struct GraphNode {
     pub due_cards: u32,
     /// Number of distinct notes this one is linked with, in either direction.
     pub degree: u32,
+    /// The highest level (0-5) a tutor session records for this note; `None`
+    /// when no session's skill map points at it.
+    #[serde(default)]
+    pub mastery: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +80,9 @@ pub struct Note {
     pub links: Vec<NoteRef>,
     pub backlinks: Vec<NoteRef>,
     pub cards: Vec<Card>,
+    /// As [`GraphNode::mastery`].
+    #[serde(default)]
+    pub mastery: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -409,6 +416,7 @@ impl VaultIndex {
                     card_count,
                     due_cards,
                     degree: neighbours[i].len() as u32,
+                    mastery: None,
                 }
             })
             .collect();
@@ -445,6 +453,7 @@ impl VaultIndex {
             links: self.refs(&self.outgoing[i]),
             backlinks: self.refs(&self.incoming[i]),
             cards,
+            mastery: None,
         })
     }
 
@@ -774,6 +783,8 @@ mod tests {
         assert_eq!(first["id"], "concepts/bit");
         assert_eq!(first["kind"], "concept");
         assert!(first["cardCount"].is_number() && first["dueCards"].is_number());
+        assert!(first["mastery"].is_null());
+        assert!(first.as_object().unwrap().contains_key("mastery"));
         assert!(json["edges"][0]["source"].is_string());
     }
 
@@ -795,6 +806,7 @@ mod tests {
         assert!(std::path::Path::new(json["path"].as_str().unwrap()).is_absolute());
         assert_eq!(json["links"][0]["title"], "Bit");
         assert!(json["backlinks"].is_array() && json["cards"].is_array());
+        assert!(json.as_object().unwrap().contains_key("mastery") && json["mastery"].is_null());
         assert!(json["markdown"].as_str().unwrap().starts_with("Introduced"));
     }
 

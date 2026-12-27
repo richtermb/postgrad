@@ -1,7 +1,8 @@
-import { Camera, GraduationCap, Inbox, Monitor, Moon, Network, Settings as SettingsIcon, Sun } from "lucide-react";
+import { Camera, GraduationCap, Inbox, MessagesSquare, Monitor, Moon, Network, Settings as SettingsIcon, Sun } from "lucide-react";
 import type { ReactNode } from "react";
 import type { Screen } from "../lib/router";
 import type { ThemePref } from "../lib/theme";
+import { useTutor } from "../lib/tutorStore";
 import { cx, Spinner } from "./ui";
 
 type Props = {
@@ -20,6 +21,17 @@ type Props = {
 
 const mod = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl+";
 
+/** A spinner on the Tutor entry while any session is waiting for the tutor's reply. */
+function TutorBadge() {
+  const thinking = useTutor((s) => s.sessions.some((x) => x.status === "thinking"));
+  if (!thinking) return null;
+  return (
+    <span data-testid="tutor-badge" className="absolute -top-1.5 left-[13px] inline-flex h-4 w-4 items-center justify-center rounded-full bg-surface text-accent">
+      <Spinner className="h-3 w-3" />
+    </span>
+  );
+}
+
 export function Rail(p: Props) {
   const items: { screen: Screen; label: string; icon: ReactNode; badge?: ReactNode; key: string }[] = [
     { screen: "graph", label: "Graph", icon: <Network className="h-[18px] w-[18px]" />, key: "1" },
@@ -35,11 +47,12 @@ export function Rail(p: Props) {
           </span>
         ) : null,
     },
+    { screen: "tutor", label: "Tutor", icon: <MessagesSquare className="h-[18px] w-[18px]" />, key: "3", badge: <TutorBadge /> },
     {
       screen: "inbox",
       label: "Inbox",
       icon: <Inbox className="h-[18px] w-[18px]" />,
-      key: "3",
+      key: "4",
       badge: p.agentRunning ? (
         <span className="absolute -top-1.5 left-[13px] inline-flex h-4 w-4 items-center justify-center rounded-full bg-surface text-accent">
           <Spinner className="h-3 w-3" />
@@ -50,7 +63,7 @@ export function Rail(p: Props) {
         </span>
       ) : null,
     },
-    { screen: "settings", label: "Settings", icon: <SettingsIcon className="h-[18px] w-[18px]" />, key: "4" },
+    { screen: "settings", label: "Settings", icon: <SettingsIcon className="h-[18px] w-[18px]" />, key: "5" },
   ];
   const ThemeIcon = p.themePref === "dark" ? Moon : p.themePref === "light" ? Sun : Monitor;
   const listenLabel = !p.shakeEnabled ? "Shake to capture is off" : p.listening ? "Listening for a mouse shake" : "Not listening — Screen Recording permission needed";

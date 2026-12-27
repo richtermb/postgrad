@@ -167,9 +167,8 @@ describe("mock backend", () => {
 
     const noPerm = make("no-permission");
     expect((await noPerm.getStatus()).listening).toBe(false);
-    await expect(noPerm.captureNow()).rejects.toThrow(/Screen Recording/);
-    await noPerm.requestPermission("screenRecording");
-    expect((await noPerm.getStatus()).permissions.screenRecording).toBe(true);
+    // The grant flow (request → restart → granted) is covered in tutor.test.ts.
+    expect((await noPerm.getStatus()).permissions.screenRecording).toBe(false);
   });
 
   it("settings are validated and drive the active agent", async () => {

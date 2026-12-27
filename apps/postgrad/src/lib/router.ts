@@ -1,20 +1,26 @@
 import { useCallback, useEffect, useState } from "react";
 
-export type Screen = "graph" | "review" | "inbox" | "settings";
-export type Route = { screen: Screen; noteId: string | null };
+export type Screen = "graph" | "review" | "tutor" | "inbox" | "settings";
+/** `sessionId` applies to the Tutor screen only: a session id, "new" for the start form, or null for the latest. */
+export type Route = { screen: Screen; noteId: string | null; sessionId?: string | null };
 
-const SCREENS: Screen[] = ["graph", "review", "inbox", "settings"];
+const SCREENS: Screen[] = ["graph", "review", "tutor", "inbox", "settings"];
 
 export function parseHash(hash: string): Route {
   const raw = hash.replace(/^#\/?/, "");
   const [path = "", query = ""] = raw.split("?");
   const screen = (SCREENS as string[]).includes(path) ? (path as Screen) : "graph";
-  const noteId = new URLSearchParams(query).get("note");
-  return { screen, noteId: noteId || null };
+  const params = new URLSearchParams(query);
+  const noteId = params.get("note");
+  const sessionId = screen === "tutor" ? params.get("session") : null;
+  return { screen, noteId: noteId || null, sessionId: sessionId || null };
 }
 
 export function formatHash(r: Route): string {
-  return `#/${r.screen}${r.noteId ? `?note=${encodeURIComponent(r.noteId)}` : ""}`;
+  const parts: string[] = [];
+  if (r.screen === "tutor" && r.sessionId) parts.push(`session=${encodeURIComponent(r.sessionId)}`);
+  if (r.noteId) parts.push(`note=${encodeURIComponent(r.noteId)}`);
+  return `#/${r.screen}${parts.length ? `?${parts.join("&")}` : ""}`;
 }
 
 /** Hash-based routing: works identically in the Tauri webview and a browser, and gives Back for free. */

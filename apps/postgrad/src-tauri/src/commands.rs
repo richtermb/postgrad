@@ -4,7 +4,7 @@
 
 use postgrad_core::{
     AgentRun, Capture, Card, Graph, Note, Permissions, Postgrad, ReviewStats, SearchHit, Settings,
-    Status,
+    Status, TutorMessage, TutorSession, TutorTranscript,
 };
 use tauri::{AppHandle, State};
 use tauri_plugin_opener::OpenerExt;
@@ -71,6 +71,14 @@ pub async fn get_status(state: State<'_, AppState>) -> CommandResult<Status> {
     .await
 }
 
+/// Does everything the app can do towards a permission, off the UI thread:
+/// asks macOS for it, and opens the pane of System Settings that holds its
+/// switch.
+///
+/// For Screen Recording the request (`CGRequestScreenCaptureAccess`) is also
+/// what puts postgrad in the list of that pane, so it is made every time;
+/// macOS shows its own prompt for it only once. The grant takes effect when
+/// the app is restarted (`restart_app`).
 #[tauri::command]
 pub async fn request_permission(app: AppHandle, kind: PermissionKind) -> CommandResult<()> {
     blocking(move || {
@@ -78,9 +86,7 @@ pub async fn request_permission(app: AppHandle, kind: PermissionKind) -> Command
             PermissionKind::Accessibility => platform::request_accessibility(),
             PermissionKind::ScreenRecording => platform::request_screen_recording(),
         };
-        // macOS shows its own prompt only once; the Settings pane is where the
-        // switch actually lives, so open it whenever the grant is missing.
-        if !granted && cfg!(target_os = "macos") {
+        if needs_settings_pane(granted) {
             app.opener()
                 .open_url(kind.settings_url(), None::<&str>)
                 .map_err(|err| err.to_string())?;
@@ -88,6 +94,22 @@ pub async fn request_permission(app: AppHandle, kind: PermissionKind) -> Command
         Ok::<_, String>(())
     })
     .await
+}
+
+/// Whether to open System Settings after asking for a permission: whenever
+/// the grant is still missing (the switch lives there), on macOS only.
+fn needs_settings_pane(granted: bool) -> bool {
+    !granted && cfg!(target_os = "macos")
+}
+
+/// Relaunches postgrad. A Screen Recording grant only reaches a process
+/// started after it was given.
+#[tauri::command]
+pub async fn restart_app(app: AppHandle) -> CommandResult<()> {
+    // Goes through the normal exit (plugins clean up, the single-instance
+    // lock is released) and starts the app again.
+    app.request_restart();
+    Ok(())
 }
 
 #[tauri::command]
@@ -195,6 +217,57 @@ pub async fn get_review_stats(state: State<'_, AppState>) -> CommandResult<Revie
     with_core(&state, |core| core.get_review_stats()).await
 }
 
+#[tauri::command]
+pub async fn tutor_list_sessions(state: State<'_, AppState>) -> CommandResult<Vec<TutorSession>> {
+    with_core(&state, |core| Ok(core.tutor_list_sessions())).await
+}
+
+/// Starts a session on a topic, on notes, or both; the tutor's first message
+/// arrives as `tutor:*` events.
+#[tauri::command(rename_all = "camelCase")]
+pub async fn tutor_start(
+    state: State<'_, AppState>,
+    topic: Option<String>,
+    note_ids: Option<Vec<String>>,
+    target_level: Option<u8>,
+) -> CommandResult<TutorSession> {
+    with_core(&state, move |core| {
+        core.tutor_start(topic, note_ids.unwrap_or_default(), target_level)
+    })
+    .await
+}
+
+/// `{ session, messages }`
+#[tauri::command]
+pub async fn tutor_get_session(
+    state: State<'_, AppState>,
+    id: String,
+) -> CommandResult<TutorTranscript> {
+    with_core(&state, move |core| core.tutor_get_session(&id)).await
+}
+
+/// Sends the user's message; returns it as stored. The reply arrives as
+/// `tutor:*` events.
+#[tauri::command]
+pub async fn tutor_send(
+    state: State<'_, AppState>,
+    id: String,
+    text: String,
+) -> CommandResult<TutorMessage> {
+    with_core(&state, move |core| core.tutor_send(&id, &text)).await
+}
+
+#[tauri::command]
+pub async fn tutor_cancel(state: State<'_, AppState>, id: String) -> CommandResult<()> {
+    state.core.tutor_cancel(&id);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn tutor_delete_session(state: State<'_, AppState>, id: String) -> CommandResult<()> {
+    with_core(&state, move |core| core.tutor_delete_session(&id)).await
+}
+
 /// Runs one core call on the blocking pool.
 async fn with_core<T, F>(state: &State<'_, AppState>, work: F) -> CommandResult<T>
 where
@@ -236,6 +309,12 @@ mod tests {
         assert_eq!(json["permissions"]["screenRecording"], true);
         assert_eq!(json["permissions"]["accessibility"], false);
         assert_eq!(json["listening"], true);
+    }
+
+    #[test]
+    fn settings_pane_opens_only_for_a_missing_grant_on_macos() {
+        assert!(!needs_settings_pane(true));
+        assert_eq!(needs_settings_pane(false), cfg!(target_os = "macos"));
     }
 
     #[cfg(not(target_os = "macos"))]

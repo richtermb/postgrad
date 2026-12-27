@@ -10,9 +10,14 @@ pub mod stream;
 
 use serde::{Deserialize, Serialize};
 
-pub use command::{build_command, AgentCommand, AgentInvocation};
+pub use command::{
+    build_command, build_tutor_command, AgentCommand, AgentInvocation, TutorInvocation,
+};
 pub use detect::{choose_agent, detect_agents, DetectedAgents};
-pub use runner::{run_agent, AgentLine, CancelToken, RunOptions, RunOutcome, Stream};
+pub use runner::{
+    conclude, run_agent, run_process, AgentLine, CancelToken, ProcessEnd, Report, RunOptions,
+    RunOutcome, Stream,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

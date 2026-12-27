@@ -45,7 +45,11 @@ pub fn screen_recording_granted() -> bool {
 }
 
 pub fn request_screen_recording() -> bool {
-    // SAFETY: as above. Shows the system prompt at most once per install.
+    // SAFETY: as above. Registers the app in System Settings → Privacy &
+    // Security → Screen Recording (so it appears in that list) and shows the
+    // system prompt, at most once per install. Returns whether this process
+    // may capture now, which stays false until the app is restarted after
+    // the grant.
     unsafe { CGRequestScreenCaptureAccess() }
 }
 

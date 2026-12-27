@@ -1,5 +1,6 @@
 //! The facade: one object, one method per UI command.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -10,9 +11,9 @@ use chrono::{Local, SecondsFormat, Utc};
 
 use crate::agent::runner::DEFAULT_TIMEOUT;
 use crate::agent::{
-    build_command, choose_agent, detect_agents, prompts, run_agent, runs, AgentInvocation,
-    AgentKind, AgentRun, CancelToken, DetectedAgents, Permissions, RunKind, RunOptions, RunStatus,
-    Status,
+    build_command, build_tutor_command, choose_agent, conclude, detect_agents, prompts, run_agent,
+    run_process, runs, AgentInvocation, AgentKind, AgentRun, CancelToken, DetectedAgents,
+    Permissions, RunKind, RunOptions, RunStatus, Status, TutorInvocation,
 };
 use crate::capture::{self, Capture, CaptureStatus, NewCapture};
 use crate::error::{Error, Result};
@@ -21,10 +22,22 @@ use crate::notes::{BrokenLink, Graph, Note, SearchHit, VaultIndex};
 use crate::settings::{AppConfig, Settings};
 use crate::shake::ShakeDetector;
 use crate::srs::{Card, Clock, ReviewStats, SrsStore, SyncReport};
+use crate::tutor::store::StoredSession;
+use crate::tutor::stream::TutorStream;
+use crate::tutor::{
+    self, skillmap, TutorMessage, TutorRole, TutorSession, TutorStatus, TutorTranscript,
+    DEFAULT_TARGET_LEVEL, MAX_LEVEL,
+};
 use crate::vault::{home_dir, Vault};
 
 /// Most captures handed to the agent in one run.
 pub const INGEST_BATCH_SIZE: usize = 5;
+
+/// How long the tutor may take over one reply before it is stopped.
+pub const TUTOR_TURN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const MAX_TUTOR_TITLE_CHARS: usize = 80;
+/// Longest message the user can send to the tutor.
+const MAX_TUTOR_MESSAGE_CHARS: usize = 20_000;
 
 struct ActiveRun {
     id: String,
@@ -41,6 +54,40 @@ struct Inner {
     /// path in the future).
     agents_override: Mutex<Option<DetectedAgents>>,
     agent_timeout: Mutex<Duration>,
+    /// The tutor turns in progress, by session id. Held while a session
+    /// file is read-modified-written, so those never interleave. Lock order:
+    /// `active`, then `tutor`, then `settings`.
+    tutor: Mutex<HashMap<String, CancelToken>>,
+    tutor_timeout: Mutex<Duration>,
+}
+
+/// One tutor reply to produce; made by `tutor_start` and `tutor_send`.
+struct TutorTurn {
+    vault: Vault,
+    session_id: String,
+    /// Id the tutor's message will have; deltas carry it too.
+    message_id: String,
+    cancel: CancelToken,
+}
+
+/// Ends a tutor turn that did not end itself (a panic in the turn thread),
+/// so the session is never left `thinking` with nothing running.
+struct TutorTurnGuard<'a> {
+    app: &'a Postgrad,
+    turn: &'a TutorTurn,
+    finished: bool,
+}
+
+impl Drop for TutorTurnGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.app.settle_tutor_turn(self.turn, |stored| {
+                stored.session.status = TutorStatus::Failed;
+                stored.session.error = Some("the tutor's turn ended unexpectedly".to_string());
+                None
+            });
+        }
+    }
 }
 
 /// Everything a prepared agent run needs; produced by `start_job`.
@@ -95,6 +142,7 @@ impl Postgrad {
 
         // Clean up after a previous session that ended mid-run.
         runs::recover_interrupted(&vault, Utc::now())?;
+        tutor::store::recover_interrupted(&vault);
         for stuck in capture::list(&vault)? {
             if stuck.status == CaptureStatus::Processing {
                 capture::set_status(&vault, &stuck.id, CaptureStatus::Pending, None)?;
@@ -110,6 +158,8 @@ impl Postgrad {
                 active: Mutex::new(None),
                 agents_override: Mutex::new(None),
                 agent_timeout: Mutex::new(DEFAULT_TIMEOUT),
+                tutor: Mutex::new(HashMap::new()),
+                tutor_timeout: Mutex::new(TUTOR_TURN_TIMEOUT),
             }),
         })
     }
@@ -139,19 +189,25 @@ impl Postgrad {
     }
 
     /// Saves the settings. Changing `vaultPath` switches to (and initializes)
-    /// the other vault; this is refused while an agent run is in progress.
+    /// the other vault; this is refused while an agent run or a tutor turn
+    /// is in progress.
     pub fn set_settings(&self, settings: Settings) -> Result<Settings> {
         let settings = settings.normalized();
         let vault_changed = {
             let active = lock(&self.inner.active);
+            let tutor_turns = lock(&self.inner.tutor);
             let mut current = lock(&self.inner.settings);
             let vault_changed = current.vault_path != settings.vault_path;
             if vault_changed {
                 if active.is_some() {
                     return Err(Error::AgentBusy);
                 }
+                if !tutor_turns.is_empty() {
+                    return Err(Error::TutorBusy);
+                }
                 let vault = settings.vault();
                 vault.init()?;
+                tutor::store::recover_interrupted(&vault);
                 let srs = SrsStore::open(&vault.db_path())?;
                 *lock(&self.inner.srs) = srs;
             }
@@ -431,6 +487,7 @@ impl Postgrad {
         let options = RunOptions {
             timeout: *lock(&self.inner.agent_timeout),
             log_path: Some(runs::log_path(&vault, &run.id)),
+            append_log: false,
             cancel,
         };
         let run_id = run.id.clone();
@@ -511,7 +568,12 @@ impl Postgrad {
     pub fn get_graph(&self) -> Result<Graph> {
         let (index, _) = self.refresh()?;
         let counts = lock(&self.inner.srs).card_counts(Utc::now())?;
-        Ok(index.graph(&counts))
+        let mut graph = index.graph(&counts);
+        let mastery = tutor::store::mastery(&self.vault());
+        for node in &mut graph.nodes {
+            node.mastery = mastery.get(&node.id.to_lowercase()).copied();
+        }
+        Ok(graph)
     }
 
     pub fn get_note(&self, id: &str) -> Result<Note> {
@@ -521,7 +583,11 @@ impl Postgrad {
             .map(|note| note.id.clone())
             .ok_or_else(|| Error::NotFound(format!("note {id}")))?;
         let cards = lock(&self.inner.srs).cards_for_note(&canonical)?;
-        index.note(&canonical, cards)
+        let mut note = index.note(&canonical, cards)?;
+        note.mastery = tutor::store::mastery(&self.vault())
+            .get(&note.id.to_lowercase())
+            .copied();
+        Ok(note)
     }
 
     /// Top 20 notes matching the query, title matches first.
@@ -532,6 +598,387 @@ impl Postgrad {
     /// `[[links]]` that point at no note.
     pub fn broken_links(&self) -> Result<Vec<BrokenLink>> {
         Ok(VaultIndex::scan(&self.vault())?.broken_links().to_vec())
+    }
+
+    // ----- tutor --------------------------------------------------------
+
+    /// How long the tutor may take over one reply (default 5 min).
+    pub fn set_tutor_timeout(&self, timeout: Duration) {
+        *lock(&self.inner.tutor_timeout) = timeout;
+    }
+
+    /// Tutor sessions, newest first.
+    pub fn tutor_list_sessions(&self) -> Vec<TutorSession> {
+        tutor::store::load_all(&self.vault())
+            .into_iter()
+            .map(|stored| stored.session)
+            .collect()
+    }
+
+    /// A session with its conversation so far.
+    pub fn tutor_get_session(&self, id: &str) -> Result<TutorTranscript> {
+        let stored = tutor::store::load(&self.vault(), id)?;
+        Ok(TutorTranscript {
+            session: stored.session,
+            messages: stored.messages,
+        })
+    }
+
+    /// Starts a tutoring session on a topic, on a set of notes, or both (at
+    /// least one is required; only the notes given are covered). The session
+    /// is returned at once in `thinking` state while the tutor prepares its
+    /// first message in the background; that arrives as events.
+    pub fn tutor_start(
+        &self,
+        topic: Option<String>,
+        note_ids: Vec<String>,
+        target_level: Option<u8>,
+    ) -> Result<TutorSession> {
+        let topic = topic
+            .map(|topic| topic.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|topic| !topic.is_empty());
+        if topic.is_none() && note_ids.is_empty() {
+            return Err(Error::Invalid(
+                "a tutoring session needs a topic or at least one note".to_string(),
+            ));
+        }
+        let settings = self.get_settings();
+        let vault = settings.vault();
+
+        // Canonical ids, in the order given, without repeats.
+        let mut notes: Vec<String> = Vec::new();
+        let mut first_title = None;
+        if !note_ids.is_empty() {
+            let index = VaultIndex::scan(&vault)?;
+            for id in &note_ids {
+                let note = index
+                    .get(id)
+                    .ok_or_else(|| Error::NotFound(format!("note {id}")))?;
+                if !notes.contains(&note.id) {
+                    first_title.get_or_insert_with(|| note.title.clone());
+                    notes.push(note.id.clone());
+                }
+            }
+        }
+        let topic = topic
+            .or(first_title)
+            .unwrap_or_else(|| "Untitled".to_string());
+        let (agent, _) = choose_agent(settings.agent, &self.agents()).ok_or(Error::NoAgent)?;
+
+        let now = now_string();
+        let target_level = target_level
+            .unwrap_or(DEFAULT_TARGET_LEVEL)
+            .clamp(1, MAX_LEVEL);
+        let mut title: String = topic.chars().take(MAX_TUTOR_TITLE_CHARS).collect();
+        if title.len() < topic.len() {
+            title.push('…');
+        }
+        let stored = StoredSession {
+            session: TutorSession {
+                id: capture::new_id(Utc::now()),
+                title,
+                topic,
+                note_ids: notes,
+                agent,
+                created_at: now.clone(),
+                updated_at: now,
+                status: TutorStatus::Thinking,
+                target_level,
+                skills: Vec::new(),
+                overall: 0.0,
+                completed: false,
+                error: None,
+            },
+            messages: Vec::new(),
+            agent_session_id: None,
+        };
+        let turn = TutorTurn {
+            vault: vault.clone(),
+            session_id: stored.session.id.clone(),
+            message_id: capture::new_id(Utc::now()),
+            cancel: CancelToken::new(),
+        };
+        {
+            let mut turns = lock(&self.inner.tutor);
+            tutor::store::save(&vault, &stored)?;
+            turns.insert(turn.session_id.clone(), turn.cancel.clone());
+        }
+        self.emit(Event::TutorSessionUpdated(stored.session.clone()));
+        self.spawn_tutor_turn(turn);
+        Ok(stored.session)
+    }
+
+    /// Sends the user's message and starts the tutor's reply in the
+    /// background. Refused while the tutor is still replying.
+    pub fn tutor_send(&self, id: &str, text: &str) -> Result<TutorMessage> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(Error::Invalid("the message is empty".to_string()));
+        }
+        if text.chars().count() > MAX_TUTOR_MESSAGE_CHARS {
+            return Err(Error::Invalid(format!(
+                "the message is longer than {MAX_TUTOR_MESSAGE_CHARS} characters"
+            )));
+        }
+        let vault = self.vault();
+        let (turn, message, session) = {
+            let mut turns = lock(&self.inner.tutor);
+            if turns.contains_key(id) {
+                return Err(Error::TutorBusy);
+            }
+            let mut stored = tutor::store::load(&vault, id)?;
+            let now = now_string();
+            let message = TutorMessage {
+                id: capture::new_id(Utc::now()),
+                role: TutorRole::User,
+                text: text.to_string(),
+                created_at: now.clone(),
+            };
+            stored.messages.push(message.clone());
+            stored.session.status = TutorStatus::Thinking;
+            stored.session.error = None;
+            stored.session.updated_at = now;
+            tutor::store::save(&vault, &stored)?;
+            let turn = TutorTurn {
+                vault: vault.clone(),
+                session_id: stored.session.id.clone(),
+                message_id: capture::new_id(Utc::now()),
+                cancel: CancelToken::new(),
+            };
+            turns.insert(turn.session_id.clone(), turn.cancel.clone());
+            (turn, message, stored.session)
+        };
+        self.emit(Event::TutorMessageAdded {
+            session_id: session.id.clone(),
+            message: message.clone(),
+        });
+        self.emit(Event::TutorSessionUpdated(session));
+        self.spawn_tutor_turn(turn);
+        Ok(message)
+    }
+
+    /// Stops the tutor's reply in progress; what it had written so far is
+    /// dropped and the session goes back to `idle`. Returns whether a reply
+    /// was in progress.
+    pub fn tutor_cancel(&self, id: &str) -> bool {
+        match lock(&self.inner.tutor).get(id) {
+            Some(cancel) => {
+                cancel.cancel();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Deletes a session and its conversation, stopping its reply in
+    /// progress if there is one.
+    pub fn tutor_delete_session(&self, id: &str) -> Result<()> {
+        {
+            let mut turns = lock(&self.inner.tutor);
+            tutor::store::delete(&self.vault(), id)?;
+            // The turn thread finds its entry gone and leaves no trace.
+            if let Some(cancel) = turns.remove(id) {
+                cancel.cancel();
+            }
+        }
+        // The notes' mastery may have changed.
+        self.emit(Event::VaultChanged);
+        Ok(())
+    }
+
+    fn spawn_tutor_turn(&self, turn: TutorTurn) {
+        let this = self.clone();
+        let spawned = thread::Builder::new()
+            .name("postgrad-tutor".into())
+            .spawn(move || this.run_tutor_turn(&turn));
+        if let Err(err) = spawned {
+            // The closure (and with it the turn) is gone; all that is left
+            // to do is to say so. The session shows as failed on next open.
+            eprintln!("postgrad: could not start the tutor thread: {err}");
+        }
+    }
+
+    /// Applies the end of a turn to the stored session, unless the session
+    /// was deleted meanwhile. `change` returns the tutor's message, if the
+    /// turn produced one. Emits the resulting events.
+    fn settle_tutor_turn(
+        &self,
+        turn: &TutorTurn,
+        change: impl FnOnce(&mut StoredSession) -> Option<TutorMessage>,
+    ) {
+        let (session, message, mastery_changed) = {
+            let mut turns = lock(&self.inner.tutor);
+            if turns.remove(&turn.session_id).is_none() {
+                return; // deleted while the turn ran
+            }
+            let Ok(mut stored) = tutor::store::load(&turn.vault, &turn.session_id) else {
+                return;
+            };
+            let skills_before = stored.session.skills.clone();
+            let message = change(&mut stored);
+            if let Some(message) = &message {
+                stored.messages.push(message.clone());
+            }
+            stored.session.updated_at = now_string();
+            if let Err(err) = tutor::store::save(&turn.vault, &stored) {
+                stored.session.status = TutorStatus::Failed;
+                stored.session.error = Some(format!("could not save the session: {err}"));
+            }
+            let mastery_changed = stored.session.skills != skills_before;
+            (stored.session, message, mastery_changed)
+        };
+        if let Some(message) = message {
+            self.emit(Event::TutorMessageAdded {
+                session_id: session.id.clone(),
+                message,
+            });
+        }
+        self.emit(Event::TutorSessionUpdated(session));
+        if mastery_changed {
+            self.emit(Event::VaultChanged);
+        }
+    }
+
+    /// One reply of the tutor: one read-only agent process, which opens the
+    /// conversation or resumes the CLI's own record of it.
+    fn run_tutor_turn(&self, turn: &TutorTurn) {
+        let mut guard = TutorTurnGuard {
+            app: self,
+            turn,
+            finished: false,
+        };
+        let fail = |error: String| {
+            self.settle_tutor_turn(turn, |stored| {
+                stored.session.status = TutorStatus::Failed;
+                stored.session.error = Some(error);
+                None
+            });
+        };
+        let stored = match tutor::store::load(&turn.vault, &turn.session_id) {
+            Ok(stored) => stored,
+            Err(err) => {
+                guard.finished = true;
+                return fail(err.to_string());
+            }
+        };
+        let agent = stored.session.agent;
+        let Some(binary) = self.agents().path(agent).map(PathBuf::from) else {
+            guard.finished = true;
+            return fail(format!(
+                "this session runs on `{0}`, which was not found: install it, or start a new session",
+                agent.binary_name()
+            ));
+        };
+
+        let system_prompt = tutor::prompt::system_prompt(
+            &stored.session.topic,
+            &stored.session.note_ids,
+            stored.session.target_level,
+        );
+        let last_user_text = stored
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == TutorRole::User)
+            .map(|message| message.text.as_str());
+        let text = match (&stored.agent_session_id, last_user_text) {
+            // The agent holds the conversation: it only needs what is new.
+            (Some(_), Some(text)) => text.to_string(),
+            // No conversation with the agent yet (the first turn, or every
+            // earlier one failed before the agent answered).
+            (_, said) => tutor::prompt::opening_turn(said, &stored.session.skills),
+        };
+        let command = build_tutor_command(&TutorInvocation {
+            kind: agent,
+            binary: &binary,
+            vault: turn.vault.root(),
+            system_prompt: &system_prompt,
+            text: &text,
+            resume: stored.agent_session_id.as_deref(),
+            path_env: std::env::var_os("PATH"),
+            home: home_dir(),
+        });
+        let options = RunOptions {
+            timeout: *lock(&self.inner.tutor_timeout),
+            log_path: Some(tutor::store::log_path(&turn.vault, &turn.session_id)),
+            append_log: true,
+            cancel: turn.cancel.clone(),
+        };
+
+        let mut stream = TutorStream::new(agent, turn.vault.root());
+        let mut shown = String::new();
+        let (end, mut log) = run_process(&command, &options, &mut |source, raw| {
+            if !stream.feed(source, raw) {
+                return;
+            }
+            let visible = skillmap::visible(&stream.text());
+            if !visible.is_empty() && visible != shown {
+                shown.clone_from(&visible);
+                self.emit(Event::TutorDelta {
+                    session_id: turn.session_id.clone(),
+                    message_id: turn.message_id.clone(),
+                    text: visible,
+                });
+            }
+        });
+        let extracted = skillmap::extract(&stream.text());
+        if let Some(Err(reason)) = &extracted.map {
+            log.line(&format!(
+                "[postgrad] ignored a skill map that could not be read: {reason}"
+            ));
+        }
+        let outcome = conclude(end, &stream, &options, log);
+        // The agent ran but never got as far as resuming: it no longer has
+        // the conversation (its history was cleared, say).
+        let lost = stored.agent_session_id.is_some()
+            && outcome.exit_code.is_some()
+            && outcome.status == RunStatus::Failed
+            && !stream.started();
+
+        guard.finished = true;
+        self.settle_tutor_turn(turn, |stored| {
+            if let Some(id) = stream.session_id() {
+                stored.agent_session_id = Some(id.to_string());
+            }
+            match outcome.status {
+                RunStatus::Succeeded if !extracted.text.is_empty() => {
+                    if let Some(Ok(map)) = extracted.map {
+                        stored.session.apply(map);
+                    }
+                    stored.session.status = TutorStatus::Idle;
+                    stored.session.error = None;
+                    Some(TutorMessage {
+                        id: turn.message_id.clone(),
+                        role: TutorRole::Tutor,
+                        text: extracted.text,
+                        created_at: now_string(),
+                    })
+                }
+                RunStatus::Cancelled => {
+                    stored.session.status = TutorStatus::Idle;
+                    stored.session.error = None;
+                    None
+                }
+                _ => {
+                    stored.session.status = TutorStatus::Failed;
+                    let error = outcome
+                        .error
+                        .unwrap_or_else(|| "the tutor did not reply".to_string());
+                    stored.session.error = Some(if lost {
+                        // Open a new conversation next time instead of
+                        // failing the same way for ever.
+                        stored.agent_session_id = None;
+                        format!(
+                            "{error} (the agent no longer has this conversation; \
+                             your next message starts it again from the skill map)"
+                        )
+                    } else {
+                        error
+                    });
+                    None
+                }
+            }
+        });
     }
 
     // ----- reviews ------------------------------------------------------

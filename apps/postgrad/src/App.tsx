@@ -8,12 +8,14 @@ import { api } from "./lib/api";
 import { useRoute, type Screen } from "./lib/router";
 import { AppProvider, useApp } from "./lib/store";
 import { useTheme, type ThemePref } from "./lib/theme";
+import { teachNoteIds } from "./lib/tutor";
 import { GraphScreen } from "./screens/GraphScreen";
 import { InboxScreen } from "./screens/InboxScreen";
 import { ReviewScreen } from "./screens/ReviewScreen";
 import { SettingsScreen } from "./screens/SettingsScreen";
+import { TutorScreen } from "./screens/TutorScreen";
 
-const SCREEN_KEYS: Record<string, Screen> = { "1": "graph", "2": "review", "3": "inbox", "4": "settings" };
+const SCREEN_KEYS: Record<string, Screen> = { "1": "graph", "2": "review", "3": "tutor", "4": "inbox", "5": "settings" };
 const NEXT_THEME: Record<ThemePref, ThemePref> = { system: "dark", dark: "light", light: "system" };
 
 export default function App() {
@@ -32,6 +34,7 @@ function Shell({ route, go }: ReturnType<typeof useRoute>) {
   const [trail, setTrail] = useState<string[]>([]);
   const [capturing, setCapturing] = useState(false);
   const { screen, noteId } = route;
+  const sessionId = route.sessionId ?? null;
 
   const navigate = useCallback(
     (s: Screen) => {
@@ -45,24 +48,40 @@ function Shell({ route, go }: ReturnType<typeof useRoute>) {
     (id: string) => {
       if (id === noteId) return;
       if (noteId) setTrail((t) => [...t.slice(-30), noteId]);
-      go({ screen, noteId: id });
+      go({ screen, noteId: id, sessionId });
     },
-    [go, noteId, screen],
+    [go, noteId, screen, sessionId],
   );
 
   const closeNote = useCallback(() => {
     setTrail([]);
-    go({ screen, noteId: null });
-  }, [go, screen]);
+    go({ screen, noteId: null, sessionId });
+  }, [go, screen, sessionId]);
 
   const back = useCallback(() => {
     const prev = trail[trail.length - 1];
     if (!prev) return;
     setTrail((t) => t.slice(0, -1));
-    go({ screen, noteId: prev });
-  }, [go, screen, trail]);
+    go({ screen, noteId: prev, sessionId });
+  }, [go, screen, sessionId, trail]);
 
-  const { attempt } = app;
+  const openSession = useCallback(
+    (id: string | null) => {
+      setTrail([]);
+      go({ screen: "tutor", noteId: null, sessionId: id });
+    },
+    [go],
+  );
+
+  const { attempt, startTutor, graph } = app;
+  const teach = useCallback(
+    async (id: string) => {
+      const session = await startTutor({ topic: null, noteIds: teachNoteIds(graph, id), targetLevel: null });
+      if (session) openSession(session.id);
+    },
+    [startTutor, graph, openSession],
+  );
+
   const capture = useCallback(async () => {
     setCapturing(true);
     await attempt("Could not capture", () => api.captureNow());
@@ -126,9 +145,10 @@ function Shell({ route, go }: ReturnType<typeof useRoute>) {
           <>
             {screen === "graph" && <GraphScreen selectedId={noteId} theme={theme} onOpenNote={openNote} onCloseNote={closeNote} onCapture={() => void capture()} capturing={capturing} />}
             {screen === "review" && <ReviewScreen onOpenNote={openNote} onGoToGraph={() => navigate("graph")} />}
+            {screen === "tutor" && <TutorScreen sessionId={sessionId} onOpenSession={openSession} onOpenNote={openNote} />}
             {screen === "inbox" && <InboxScreen onCapture={() => void capture()} capturing={capturing} />}
             {screen === "settings" && <SettingsScreen onGoToInbox={() => navigate("inbox")} />}
-            {noteId && <NotePanel noteId={noteId} onOpenNote={openNote} onClose={closeNote} canGoBack={trail.length > 0} onBack={back} />}
+            {noteId && <NotePanel noteId={noteId} onOpenNote={openNote} onClose={closeNote} canGoBack={trail.length > 0} onBack={back} onTeach={teach} />}
           </>
         )}
       </main>

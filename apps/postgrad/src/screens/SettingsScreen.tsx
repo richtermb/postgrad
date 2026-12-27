@@ -1,5 +1,6 @@
 import { Check, FolderOpen, RefreshCw, Shuffle, TriangleAlert } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
+import { RESTART_HINT, ScreenRecordingActions } from "../components/ScreenRecordingFix";
 import { Button, Pill, Segmented, Spinner, Toggle } from "../components/ui";
 import { api } from "../lib/api";
 import { useApp } from "../lib/store";
@@ -7,7 +8,7 @@ import type { PermissionKind, Settings, ShakeSensitivity } from "../lib/types";
 import { agentName } from "./InboxScreen";
 
 export function SettingsScreen({ onGoToInbox }: { onGoToInbox: () => void }) {
-  const { settings, status, runs, saveSettings, attempt, refreshStatus } = useApp();
+  const { settings, status, runs, saveSettings, attempt, refreshStatus, screenRecordingRequested } = useApp();
   const [requesting, setRequesting] = useState<PermissionKind | null>(null);
   const running = runs.some((r) => r.status === "running");
 
@@ -120,14 +121,17 @@ export function SettingsScreen({ onGoToInbox }: { onGoToInbox: () => void }) {
             </Row>
           </Group>
 
-          <Group title="Permissions" description="Granted in macOS System Settings › Privacy & Security. Changes may need postgrad to be reopened.">
+          <Group title="Permissions" description="Granted in macOS System Settings › Privacy & Security. Screen Recording takes effect after postgrad restarts.">
             <Permission
               name="Screen Recording"
               required
               granted={status.permissions.screenRecording}
-              why="Needed to take the screenshot of what you are reading. Without it nothing can be captured."
-              busy={requesting === "screenRecording"}
-              onRequest={() => void request("screenRecording")}
+              why={
+                !status.permissions.screenRecording && screenRecordingRequested
+                  ? RESTART_HINT
+                  : "Needed to take the screenshot of what you are reading. macOS applies it after postgrad restarts."
+              }
+              action={<ScreenRecordingActions />}
               testid="perm-screenRecording"
             />
             <Permission
@@ -191,10 +195,29 @@ function AgentPath({ name, path, install, active }: { name: string; path: string
   );
 }
 
-function Permission({ name, required, granted, why, busy, onRequest, testid }: { name: string; required?: boolean; granted: boolean; why: string; busy: boolean; onRequest: () => void; testid: string }) {
+function Permission({
+  name,
+  required,
+  granted,
+  why,
+  busy,
+  onRequest,
+  action,
+  testid,
+}: {
+  name: string;
+  required?: boolean;
+  granted: boolean;
+  why: string;
+  busy?: boolean;
+  onRequest?: () => void;
+  /** Replaces the default "Grant…" button. */
+  action?: ReactNode;
+  testid: string;
+}) {
   return (
-    <div className="flex items-center gap-6 px-4 py-3" data-testid={testid} data-granted={granted}>
-      <div className="min-w-0 flex-1">
+    <div className="flex flex-wrap items-center gap-x-6 gap-y-2.5 px-4 py-3" data-testid={testid} data-granted={granted}>
+      <div className="min-w-[17rem] flex-1">
         <div className="flex items-center gap-2 text-[13px] font-medium text-fg">
           {name}
           <span className="text-[11.5px] font-normal text-faint">{required ? "Required" : "Optional"}</span>
@@ -206,13 +229,15 @@ function Permission({ name, required, granted, why, busy, onRequest, testid }: {
           <Check className="h-3 w-3" strokeWidth={2.5} /> Granted
         </Pill>
       ) : (
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
           <Pill tone={required ? "danger" : "warn"}>
             <TriangleAlert className="h-3 w-3" /> Not granted
           </Pill>
-          <Button variant={required ? "primary" : "default"} onClick={onRequest} disabled={busy} icon={busy ? <Spinner /> : undefined}>
-            Grant…
-          </Button>
+          {action ?? (
+            <Button variant={required ? "primary" : "default"} onClick={onRequest} disabled={busy} icon={busy ? <Spinner /> : undefined}>
+              Grant…
+            </Button>
+          )}
         </div>
       )}
     </div>

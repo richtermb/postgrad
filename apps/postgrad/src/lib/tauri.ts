@@ -25,6 +25,13 @@ export const tauriBackend: Backend = {
   listDueCards: (limit) => invoke("list_due_cards", { limit }),
   gradeCard: (cardId, rating) => invoke("grade_card", { cardId, rating }),
   getReviewStats: () => invoke("get_review_stats"),
+  tutorListSessions: () => invoke("tutor_list_sessions"),
+  tutorStart: ({ topic, noteIds, targetLevel }) => invoke("tutor_start", { topic, noteIds, targetLevel }),
+  tutorGetSession: (id) => invoke("tutor_get_session", { id }),
+  tutorSend: (id, text) => invoke("tutor_send", { id, text }),
+  tutorCancel: (id) => invoke("tutor_cancel", { id }),
+  tutorDeleteSession: (id) => invoke("tutor_delete_session", { id }),
+  restartApp: () => invoke("restart_app"),
 
   on<E extends EventName>(event: E, handler: (payload: EventMap[E]) => void) {
     let cancelled = false;

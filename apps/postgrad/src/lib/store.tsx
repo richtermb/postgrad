@@ -1,9 +1,18 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api } from "./api";
 import { appendLog } from "./logs";
-import type { AgentRun, Capture, Graph, ReviewStats, Settings, Status } from "./types";
+import { tutorDispatch } from "./tutorStore";
+import type { AgentRun, Capture, Graph, NoticeAction, ReviewStats, Settings, Status, TutorSession, TutorStartArgs } from "./types";
 
-export type Toast = { id: number; tone: "info" | "ok" | "error"; title: string; body?: string; action?: { label: string; run: () => void } };
+export type Toast = {
+  id: number;
+  tone: "info" | "ok" | "error";
+  title: string;
+  body?: string;
+  action?: { label: string; run: () => void };
+  /** A one-click fix offered inside the toast. Such a toast stays until it is dismissed. */
+  fix?: NoticeAction;
+};
 
 type AppData = {
   ready: boolean;
@@ -16,6 +25,13 @@ type AppData = {
   runs: AgentRun[];
   /** Bumped on every `vault:changed`; views holding vault data refetch when it changes. */
   vaultVersion: number;
+  /** Bumped whenever a tutor turn ends; views showing mastery refetch when it changes. */
+  tutorVersion: number;
+  /**
+   * True once "Grant access" was clicked for Screen Recording. macOS applies the grant only
+   * after a restart and the app cannot see it before, so the UI then asks for the restart.
+   */
+  screenRecordingRequested: boolean;
   toasts: Toast[];
 };
 
@@ -29,6 +45,14 @@ type AppActions = {
   attempt<T>(label: string, fn: () => Promise<T>): Promise<T | undefined>;
   toast(t: Omit<Toast, "id">): void;
   dismissToast(id: number): void;
+  /** Trigger the macOS Screen Recording prompt and open the right System Settings pane. */
+  grantScreenRecording(): Promise<void>;
+  restartApp(): Promise<void>;
+  startTutor(args: TutorStartArgs): Promise<TutorSession | undefined>;
+  /** Fetch a session's conversation (once; later messages arrive by events). */
+  loadTutorThread(id: string): Promise<void>;
+  sendTutor(id: string, text: string): Promise<boolean>;
+  deleteTutor(id: string): Promise<boolean>;
 };
 
 const Ctx = createContext<(AppData & AppActions) | null>(null);
@@ -62,6 +86,8 @@ export function AppProvider({ children, onOpenInbox }: { children: ReactNode; on
     captures: [],
     runs: [],
     vaultVersion: 0,
+    tutorVersion: 0,
+    screenRecordingRequested: false,
     toasts: [],
   });
   const toastSeq = useRef(0);
@@ -77,8 +103,9 @@ export function AppProvider({ children, onOpenInbox }: { children: ReactNode; on
   const toast = useCallback(
     (t: Omit<Toast, "id">) => {
       const id = ++toastSeq.current;
-      setData((d) => ({ ...d, toasts: [...d.toasts.slice(-3), { ...t, id }] }));
-      window.setTimeout(() => dismissToast(id), t.tone === "error" ? 8000 : 5000);
+      // One toast per fix is enough: a repeat replaces the one already showing.
+      setData((d) => ({ ...d, toasts: [...d.toasts.filter((x) => !t.fix || x.fix !== t.fix).slice(-3), { ...t, id }] }));
+      if (!t.fix) window.setTimeout(() => dismissToast(id), t.tone === "error" ? 8000 : 5000);
     },
     [dismissToast],
   );
@@ -110,6 +137,55 @@ export function AppProvider({ children, onOpenInbox }: { children: ReactNode; on
       }
     },
     [toast],
+  );
+
+  const grantScreenRecording = useCallback(async () => {
+    try {
+      await api.requestPermission("screenRecording");
+      const status = await api.getStatus().catch(() => null);
+      setData((d) => ({ ...d, status: status ?? d.status, screenRecordingRequested: true }));
+    } catch (e) {
+      toast({ tone: "error", title: "Could not request Screen Recording", body: errorMessage(e) });
+    }
+  }, [toast]);
+
+  const restartApp = useCallback(async () => {
+    await attempt("Could not restart postgrad", () => api.restartApp());
+  }, [attempt]);
+
+  const startTutor = useCallback(
+    async (args: TutorStartArgs) => {
+      const session = await attempt("Could not start the session", () => api.tutorStart(args));
+      if (session) tutorDispatch({ type: "thread", session, messages: [] });
+      return session;
+    },
+    [attempt],
+  );
+
+  const loadTutorThread = useCallback(async (id: string) => {
+    const { session, messages } = await api.tutorGetSession(id);
+    tutorDispatch({ type: "thread", session, messages });
+  }, []);
+
+  const sendTutor = useCallback(
+    async (id: string, text: string) => {
+      const message = await attempt("Could not send your message", () => api.tutorSend(id, text));
+      if (!message) return false;
+      tutorDispatch({ type: "message", sessionId: id, message });
+      return true;
+    },
+    [attempt],
+  );
+
+  const deleteTutor = useCallback(
+    async (id: string) => {
+      const ok = await attempt("Could not delete the session", () => api.tutorDeleteSession(id).then(() => true));
+      if (!ok) return false;
+      tutorDispatch({ type: "deleted", id });
+      void api.getGraph().then((graph) => setData((d) => ({ ...d, graph, tutorVersion: d.tutorVersion + 1 }))).catch(() => undefined);
+      return true;
+    },
+    [attempt],
   );
 
   const saveSettings = useCallback(
@@ -147,6 +223,9 @@ export function AppProvider({ children, onOpenInbox }: { children: ReactNode; on
           api.listAgentRuns(),
         ]);
         if (!cancelled) setData((d) => ({ ...d, ready: true, status, settings, stats, graph, captures, runs }));
+        // The tutor is optional for the rest of the app: a failure here must not block the vault.
+        const sessions = await api.tutorListSessions().catch(() => []);
+        if (!cancelled) tutorDispatch({ type: "sessions", sessions });
       } catch (e) {
         if (!cancelled) setData((d) => ({ ...d, ready: true, loadError: errorMessage(e) }));
       }
@@ -166,13 +245,23 @@ export function AppProvider({ children, onOpenInbox }: { children: ReactNode; on
       }),
       api.on("capture:updated", (c) => setData((d) => ({ ...d, captures: upsert(d.captures, c) }))),
       api.on("capture:deleted", ({ id }) => setData((d) => ({ ...d, captures: d.captures.filter((c) => c.id !== id) }))),
-      api.on("capture:notice", ({ kind, message }) =>
+      api.on("capture:notice", ({ kind, message, action }) =>
         toast({
           tone: kind === "ownWindow" || kind === "excludedApp" ? "info" : "error",
           title: kind === "noScreenRecording" || kind === "screenshotFailed" ? "Saved without a screenshot" : "Not captured",
           body: message,
+          fix: action ?? undefined,
         }),
       ),
+      api.on("tutor:session", (session) => {
+        tutorDispatch({ type: "session", session });
+        if (session.status === "thinking") return;
+        // Levels may have moved, and with them the mastery shown on the graph and on notes.
+        setData((d) => ({ ...d, tutorVersion: d.tutorVersion + 1 }));
+        quiet(refreshGraph());
+      }),
+      api.on("tutor:delta", (d) => tutorDispatch({ type: "delta", ...d })),
+      api.on("tutor:message", (m) => tutorDispatch({ type: "message", ...m })),
       api.on("settings:changed", (settings) => setData((d) => ({ ...d, settings }))),
       api.on("agent:run", (run) => {
         setData((d) => ({ ...d, runs: upsert(d.runs, run) }));
@@ -208,8 +297,8 @@ export function AppProvider({ children, onOpenInbox }: { children: ReactNode; on
   }, [refreshStats]);
 
   const value = useMemo(
-    () => ({ ...data, refreshGraph, refreshStats, refreshStatus, refreshCaptures, saveSettings, attempt, toast, dismissToast }),
-    [data, refreshGraph, refreshStats, refreshStatus, refreshCaptures, saveSettings, attempt, toast, dismissToast],
+    () => ({ ...data, refreshGraph, refreshStats, refreshStatus, refreshCaptures, saveSettings, attempt, toast, dismissToast, grantScreenRecording, restartApp, startTutor, loadTutorThread, sendTutor, deleteTutor }),
+    [data, refreshGraph, refreshStats, refreshStatus, refreshCaptures, saveSettings, attempt, toast, dismissToast, grantScreenRecording, restartApp, startTutor, loadTutorThread, sendTutor, deleteTutor],
   );
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

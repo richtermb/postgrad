@@ -18,6 +18,8 @@ pub enum Error {
     NoAgent,
     #[error("an agent run is already in progress")]
     AgentBusy,
+    #[error("the tutor is still replying")]
+    TutorBusy,
     #[error("there are no pending captures to process")]
     NothingToProcess,
     #[error("agent error: {0}")]

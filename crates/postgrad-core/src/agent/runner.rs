@@ -62,6 +62,9 @@ pub struct RunOptions {
     pub timeout: Duration,
     /// Where to write the complete raw log of the run.
     pub log_path: Option<PathBuf>,
+    /// Add to an existing log instead of replacing it (a conversation of
+    /// several processes shares one log).
+    pub append_log: bool,
     pub cancel: CancelToken,
 }
 
@@ -70,6 +73,7 @@ impl Default for RunOptions {
         Self {
             timeout: DEFAULT_TIMEOUT,
             log_path: None,
+            append_log: false,
             cancel: CancelToken::new(),
         }
     }
@@ -85,20 +89,26 @@ pub struct RunOutcome {
     pub error: Option<String>,
 }
 
-struct Log(Option<File>);
+/// The raw log of a run. Writing is best effort: a log that cannot be
+/// written never fails the run.
+pub struct Log(Option<File>);
 
 impl Log {
-    fn open(path: Option<&Path>) -> Self {
+    fn open(path: Option<&Path>, append: bool) -> Self {
         let file = path.and_then(|path| {
             if let Some(dir) = path.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
-            File::create(path).ok()
+            if append {
+                File::options().create(true).append(true).open(path).ok()
+            } else {
+                File::create(path).ok()
+            }
         });
         Self(file)
     }
 
-    fn line(&mut self, text: &str) {
+    pub fn line(&mut self, text: &str) {
         if let Some(file) = &mut self.0 {
             let _ = writeln!(file, "{text}");
         }
@@ -155,15 +165,54 @@ fn describe_exit(status: ExitStatus) -> String {
     }
 }
 
-/// Runs the agent to completion. `on_line` is called on the calling thread
-/// for every line of output, in order.
-pub fn run_agent(
-    kind: AgentKind,
+/// How a child process ended.
+#[derive(Debug)]
+pub enum ProcessEnd {
+    /// It could not be started.
+    NotStarted(String),
+    Cancelled,
+    TimedOut,
+    Exited(ExitStatus),
+    /// Waiting on it failed.
+    Lost,
+}
+
+/// What the output of a run said about its result. Implemented by the
+/// parsers of the agents' output.
+pub trait Report {
+    /// The agent's closing message.
+    fn summary(&self) -> Option<String>;
+    /// An error reported in the output, else the tail of stderr.
+    fn error(&self) -> Option<String>;
+    /// Whether the output itself reported failure (a process can exit 0 and
+    /// still have failed).
+    fn reported_error(&self) -> bool;
+}
+
+impl Report for StreamParser {
+    fn summary(&self) -> Option<String> {
+        StreamParser::summary(self)
+    }
+
+    fn error(&self) -> Option<String> {
+        StreamParser::error(self)
+    }
+
+    fn reported_error(&self) -> bool {
+        StreamParser::reported_error(self)
+    }
+}
+
+/// Runs the command to completion in its own process group, logging every
+/// line, with cancellation and a timeout. `on_line` is called on the calling
+/// thread for every line of output, in order. Returns how the process ended
+/// and the log, for [`conclude`] to finish.
+pub fn run_process(
     command: &AgentCommand,
     options: &RunOptions,
-    on_line: &mut dyn FnMut(&AgentLine),
-) -> RunOutcome {
-    let mut log = Log::open(options.log_path.as_deref());
+    on_line: &mut dyn FnMut(Stream, &str),
+) -> (ProcessEnd, Log) {
+    let mut log = Log::open(options.log_path.as_deref(), options.append_log);
     log.line(&format!(
         "$ cd {} && {} {}",
         command.cwd.display(),
@@ -195,19 +244,11 @@ pub fn run_agent(
         process.process_group(0);
     }
 
-    let mut parser = StreamParser::new(kind, &command.cwd);
     let mut child = match process.spawn() {
         Ok(child) => child,
         Err(err) => {
             let error = format!("could not start {}: {err}", command.program.display());
-            log.line(&format!("[postgrad] {error}"));
-            return RunOutcome {
-                status: RunStatus::Failed,
-                exit_code: None,
-                timed_out: false,
-                summary: None,
-                error: Some(error),
-            };
+            return (ProcessEnd::NotStarted(error), log);
         }
     };
 
@@ -220,24 +261,21 @@ pub fn run_agent(
     }
     drop(tx);
 
-    let mut handle = |stream: Stream, raw: String, log: &mut Log, parser: &mut StreamParser| {
+    let mut handle = |stream: Stream, raw: String, log: &mut Log| {
         log.line(&match stream {
             Stream::Stdout => raw.clone(),
             Stream::Stderr => format!("[stderr] {raw}"),
         });
-        let text = parser.feed(stream, &raw);
-        on_line(&AgentLine { stream, raw, text });
+        on_line(stream, &raw);
     };
 
     let deadline = Instant::now() + options.timeout;
     let mut pipes_open = true;
-    let mut exit: Option<ExitStatus> = None;
-    let mut cancelled = false;
-    let mut timed_out = false;
-    loop {
+    let mut end: Option<ProcessEnd> = None;
+    while end.is_none() {
         if pipes_open {
             match rx.recv_timeout(POLL) {
-                Ok((stream, raw)) => handle(stream, raw, &mut log, &mut parser),
+                Ok((stream, raw)) => handle(stream, raw, &mut log),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => pipes_open = false,
             }
@@ -245,24 +283,20 @@ pub fn run_agent(
             thread::sleep(POLL);
         }
         if options.cancel.is_cancelled() {
-            cancelled = true;
-            break;
-        }
-        if Instant::now() >= deadline {
-            timed_out = true;
-            break;
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                exit = Some(status);
-                break;
+            end = Some(ProcessEnd::Cancelled);
+        } else if Instant::now() >= deadline {
+            end = Some(ProcessEnd::TimedOut);
+        } else {
+            match child.try_wait() {
+                Ok(Some(status)) => end = Some(ProcessEnd::Exited(status)),
+                Ok(None) => {}
+                Err(_) => end = Some(ProcessEnd::Lost),
             }
-            Ok(None) => {}
-            Err(_) => break,
         }
     }
+    let end = end.unwrap_or(ProcessEnd::Lost);
 
-    if exit.is_none() {
+    if !matches!(end, ProcessEnd::Exited(_)) {
         kill_tree(&mut child);
     }
     // Collect whatever output is still in flight.
@@ -273,41 +307,54 @@ pub fn run_agent(
             break;
         }
         match rx.recv_timeout(left) {
-            Ok((stream, raw)) => handle(stream, raw, &mut log, &mut parser),
+            Ok((stream, raw)) => handle(stream, raw, &mut log),
             Err(_) => pipes_open = false,
         }
     }
+    (end, log)
+}
 
-    let exit_code = exit.and_then(|status| status.code());
-    let (status, error) = if cancelled {
-        (RunStatus::Cancelled, Some("cancelled".to_string()))
-    } else if timed_out {
-        let minutes = options.timeout.as_secs_f64() / 60.0;
-        (
-            RunStatus::Failed,
-            Some(format!(
-                "the agent timed out after {minutes:.0} min and was stopped"
-            )),
-        )
-    } else {
-        match exit {
-            Some(status) if status.success() && !parser.reported_error() => {
-                (RunStatus::Succeeded, None)
-            }
-            Some(status) => {
-                let detail = parser.error().or_else(|| parser.summary());
-                let error = match (status.success(), detail) {
-                    (true, Some(detail)) => detail,
-                    (_, Some(detail)) => format!("{}: {detail}", describe_exit(status)),
-                    (_, None) => describe_exit(status),
-                };
-                (RunStatus::Failed, Some(error))
-            }
-            None => (
+/// Turns the way a process ended and what its output reported into the
+/// outcome of the run, and closes the log with it.
+pub fn conclude(
+    end: ProcessEnd,
+    report: &dyn Report,
+    options: &RunOptions,
+    mut log: Log,
+) -> RunOutcome {
+    let exit_code = match &end {
+        ProcessEnd::Exited(status) => status.code(),
+        _ => None,
+    };
+    let timed_out = matches!(end, ProcessEnd::TimedOut);
+    let (status, error) = match end {
+        ProcessEnd::NotStarted(error) => (RunStatus::Failed, Some(error)),
+        ProcessEnd::Cancelled => (RunStatus::Cancelled, Some("cancelled".to_string())),
+        ProcessEnd::TimedOut => {
+            let minutes = options.timeout.as_secs_f64() / 60.0;
+            (
                 RunStatus::Failed,
-                Some("lost track of the agent process".to_string()),
-            ),
+                Some(format!(
+                    "the agent timed out after {minutes:.0} min and was stopped"
+                )),
+            )
         }
+        ProcessEnd::Exited(status) if status.success() && !report.reported_error() => {
+            (RunStatus::Succeeded, None)
+        }
+        ProcessEnd::Exited(status) => {
+            let detail = report.error().or_else(|| report.summary());
+            let error = match (status.success(), detail) {
+                (true, Some(detail)) => detail,
+                (_, Some(detail)) => format!("{}: {detail}", describe_exit(status)),
+                (_, None) => describe_exit(status),
+            };
+            (RunStatus::Failed, Some(error))
+        }
+        ProcessEnd::Lost => (
+            RunStatus::Failed,
+            Some("lost track of the agent process".to_string()),
+        ),
     };
     log.line(&format!(
         "[postgrad] {}",
@@ -321,9 +368,29 @@ pub fn run_agent(
         status,
         exit_code,
         timed_out,
-        summary: parser.summary(),
+        summary: report.summary(),
         error,
     }
+}
+
+/// Runs the agent to completion. `on_line` is called on the calling thread
+/// for every line of output, in order.
+pub fn run_agent(
+    kind: AgentKind,
+    command: &AgentCommand,
+    options: &RunOptions,
+    on_line: &mut dyn FnMut(&AgentLine),
+) -> RunOutcome {
+    let mut parser = StreamParser::new(kind, &command.cwd);
+    let (end, log) = run_process(command, options, &mut |stream, raw| {
+        let text = parser.feed(stream, raw);
+        on_line(&AgentLine {
+            stream,
+            raw: raw.to_string(),
+            text,
+        });
+    });
+    conclude(end, &parser, options, log)
 }
 
 #[cfg(all(test, unix))]

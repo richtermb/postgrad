@@ -39,7 +39,15 @@ The screenshots show built-in sample data.
    runs spaced-repetition reviews of the flashcards, using FSRS-style
    scheduling.
 
+5. **Tutor.** For anything flashcards are too shallow for, start a tutoring
+   session on a note or a topic. Your local agent acts as a Socratic tutor
+   inside the app: a short diagnostic, then one question at a time, with a
+   skill map of levels 0 to 5 per subskill that only rises on demonstrated
+   understanding. The tutor reads your vault and never edits it.
+
 The vault is plain Markdown, so it also opens in Obsidian.
+
+![A tutoring session with its skill map](docs/screenshots/tutor.png)
 
 ## Privacy
 
@@ -101,8 +109,9 @@ listening for the shake. Quit from the menu bar icon.
 ### Status
 
 The Rust and frontend test suites pass, and the macOS code type-checks, but as
-of this writing the app has not been run on a Mac and the agent runner has not
-been run against the real `claude` or `codex` CLIs.
+of this writing the app has not been run on a Mac. The tutor has been run for
+two turns against the real `claude` CLI; the capture-to-notes run has only
+been tested against stand-in scripts, and `codex` has not been run at all.
 
 ## Repository layout
 
@@ -129,6 +138,10 @@ personal, non-commercial use, for non-profit, educational or research use, and
 for evaluation, development and testing for up to seven days. Any commercial
 use requires a commercial license from Negentropy Labs, and the licensor
 retains ownership of the licensed work, including modifications to it.
+
+The tutor prompt is adapted from the socratic-tutor skill in
+[Jane Street's agent_skills](https://github.com/janestreet/agent_skills),
+copyright (c) 2026 Jane Street Group, LLC, under the MIT License.
 
 postgrad is an independent project. It is not affiliated with or endorsed by
 Negentropy Labs or screenpipe. See [NOTICE](NOTICE) for the short form of this

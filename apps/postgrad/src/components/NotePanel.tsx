@@ -1,8 +1,9 @@
-import { ArrowLeft, ExternalLink, FileText, Lightbulb, StickyNote, X } from "lucide-react";
+import { ArrowLeft, ExternalLink, FileText, Lightbulb, MessagesSquare, StickyNote, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../lib/api";
 import { dueLabel, hostOf, fileName, plural } from "../lib/format";
 import { errorMessage, useApp } from "../lib/store";
+import { levelLabel, masteryFraction } from "../lib/tutor";
 import type { Card, Note, NoteKind, NoteRef } from "../lib/types";
 import { noteBody } from "../lib/wikilinks";
 import { Markdown } from "./Markdown";
@@ -19,10 +20,33 @@ type Props = {
   onClose: () => void;
   canGoBack: boolean;
   onBack: () => void;
+  /** Start a tutor session on this note and the concepts it is linked with. */
+  onTeach: (noteId: string) => Promise<void>;
 };
 
-export function NotePanel({ noteId, onOpenNote, onClose, canGoBack, onBack }: Props) {
-  const { vaultVersion, attempt } = useApp();
+/** Tutor mastery of a note as a small ring and "n/5". */
+export function MasteryChip({ mastery, className }: { mastery: number | null | undefined; className?: string }) {
+  const f = masteryFraction(mastery);
+  if (f === null) return null;
+  const level = Math.round(f * 5);
+  const c = 2 * Math.PI * 5;
+  return (
+    <Pill tone={level >= 4 ? "ok" : "neutral"} className={className}>
+      <span className="inline-flex items-center gap-1" title={`Tutor mastery: level ${level} of 5 — ${levelLabel(level)}`} data-testid="mastery-chip" data-level={level}>
+        <svg viewBox="0 0 14 14" className="h-3 w-3 -rotate-90" aria-hidden="true">
+          <circle cx="7" cy="7" r="5" fill="none" stroke="currentColor" strokeOpacity="0.25" strokeWidth="2" />
+          <circle cx="7" cy="7" r="5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeDasharray={`${f * c} ${c}`} />
+        </svg>
+        <span className="sr-only">Tutor mastery </span>
+        {level}/5
+      </span>
+    </Pill>
+  );
+}
+
+export function NotePanel({ noteId, onOpenNote, onClose, canGoBack, onBack, onTeach }: Props) {
+  const { vaultVersion, tutorVersion, attempt, status } = useApp();
+  const [teaching, setTeaching] = useState(false);
   const [note, setNote] = useState<Note | null>(null);
   const [error, setError] = useState<string | null>(null);
   const scroller = useRef<HTMLDivElement>(null);
@@ -45,7 +69,7 @@ export function NotePanel({ noteId, onOpenNote, onClose, canGoBack, onBack }: Pr
     return () => {
       cancelled = true;
     };
-  }, [noteId, vaultVersion]);
+  }, [noteId, vaultVersion, tutorVersion]);
 
   const loading = !error && note?.id !== noteId;
   const current = note?.id === noteId ? note : null;
@@ -72,9 +96,23 @@ export function NotePanel({ noteId, onOpenNote, onClose, canGoBack, onBack }: Pr
             </>
           )}
         </div>
-        <Button size="sm" variant="ghost" icon={<ExternalLink className="h-3.5 w-3.5" />} onClick={openExternal} disabled={!current}>
-          Open in editor
+        {current && <MasteryChip mastery={current.mastery} />}
+        <Button
+          size="sm"
+          icon={teaching ? <Spinner className="h-3 w-3" /> : <MessagesSquare className="h-3.5 w-3.5" />}
+          onClick={() => {
+            setTeaching(true);
+            void onTeach(noteId).finally(() => setTeaching(false));
+          }}
+          disabled={!current || teaching || !status?.activeAgent}
+          title={status?.activeAgent ? "Start a tutor session on this note and the concepts it links to" : "No agent CLI found — the tutor needs Claude Code or Codex"}
+          data-testid="teach-me"
+        >
+          Teach me this
         </Button>
+        <IconButton label="Open in editor" onClick={openExternal} disabled={!current}>
+          <ExternalLink className="h-3.5 w-3.5" />
+        </IconButton>
         <IconButton label="Close note (Esc)" onClick={onClose}>
           <X className="h-4 w-4" />
         </IconButton>

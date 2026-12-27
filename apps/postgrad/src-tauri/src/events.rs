@@ -15,6 +15,13 @@ pub const AGENT_RUN: &str = "agent:run";
 pub const AGENT_LOG: &str = "agent:log";
 pub const VAULT_CHANGED: &str = "vault:changed";
 pub const SETTINGS_CHANGED: &str = "settings:changed";
+/// A tutor session was created or changed; the payload is the session.
+pub const TUTOR_SESSION: &str = "tutor:session";
+/// The tutor's message in progress: `{ sessionId, messageId, text }`, with
+/// `text` everything written so far.
+pub const TUTOR_DELTA: &str = "tutor:delta";
+/// A message of a tutor session is final: `{ sessionId, message }`.
+pub const TUTOR_MESSAGE: &str = "tutor:message";
 pub const SHAKE_PROGRESS: &str = "shake:progress";
 pub const SHAKE_TRIGGERED: &str = "shake:triggered";
 
@@ -30,6 +37,22 @@ pub fn frontend_event(event: &Event) -> (&'static str, Value) {
         Event::AgentLog { run_id, line } => (AGENT_LOG, json!({ "runId": run_id, "line": line })),
         Event::VaultChanged => (VAULT_CHANGED, Value::Null),
         Event::SettingsChanged(settings) => (SETTINGS_CHANGED, value(settings)),
+        Event::TutorSessionUpdated(session) => (TUTOR_SESSION, value(session)),
+        Event::TutorDelta {
+            session_id,
+            message_id,
+            text,
+        } => (
+            TUTOR_DELTA,
+            json!({ "sessionId": session_id, "messageId": message_id, "text": text }),
+        ),
+        Event::TutorMessageAdded {
+            session_id,
+            message,
+        } => (
+            TUTOR_MESSAGE,
+            json!({ "sessionId": session_id, "message": value(message) }),
+        ),
     }
 }
 
@@ -69,26 +92,56 @@ pub enum NoticeKind {
     Failed,
 }
 
-/// Payload of [`CAPTURE_NOTICE`]: `{ "kind": "...", "message": "..." }`.
+impl NoticeKind {
+    /// What the user can do about the notice from inside the app.
+    pub fn action(self) -> Option<NoticeAction> {
+        match self {
+            Self::NoScreenRecording => Some(NoticeAction::GrantScreenRecording),
+            _ => None,
+        }
+    }
+}
+
+/// A fix the UI can offer as a button on a notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NoticeAction {
+    /// Call `request_permission({ kind: "screenRecording" })`, then, once
+    /// the permission is switched on, `restart_app`.
+    GrantScreenRecording,
+}
+
+/// Payload of [`CAPTURE_NOTICE`]:
+/// `{ "kind": "...", "message": "...", "action": "grantScreenRecording" | null }`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Notice {
     pub kind: NoticeKind,
     pub message: String,
+    pub action: Option<NoticeAction>,
+}
+
+impl Notice {
+    pub fn new(kind: NoticeKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            action: kind.action(),
+        }
+    }
 }
 
 pub fn emit_notice(app: &AppHandle, kind: NoticeKind, message: impl Into<String>) {
-    let notice = Notice {
-        kind,
-        message: message.into(),
-    };
-    let _ = app.emit(CAPTURE_NOTICE, notice);
+    let _ = app.emit(CAPTURE_NOTICE, Notice::new(kind, message));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use postgrad_core::{Capture, CaptureStatus};
+    use postgrad_core::{
+        AgentKind, Capture, CaptureStatus, TutorMessage, TutorRole, TutorSession, TutorSkill,
+        TutorStatus,
+    };
 
     fn capture() -> Capture {
         Capture {
@@ -148,14 +201,105 @@ mod tests {
     }
 
     #[test]
-    fn notices_serialize_for_the_ui() {
-        let notice = Notice {
-            kind: NoticeKind::NoScreenRecording,
-            message: "m".into(),
+    fn tutor_events_have_the_documented_names_and_shapes() {
+        let session = TutorSession {
+            id: "s1".into(),
+            title: "Entropy".into(),
+            topic: "Entropy".into(),
+            note_ids: vec!["concepts/entropy".into()],
+            agent: AgentKind::Claude,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:01:00Z".into(),
+            status: TutorStatus::Thinking,
+            target_level: 4,
+            skills: vec![TutorSkill {
+                name: "Definition".into(),
+                level: 2,
+                note: Some("concepts/entropy".into()),
+                focus: true,
+            }],
+            overall: 0.5,
+            completed: false,
+            error: None,
         };
+        let (name, payload) = frontend_event(&Event::TutorSessionUpdated(session));
+        assert_eq!(name, "tutor:session");
         assert_eq!(
-            serde_json::to_value(notice).unwrap(),
-            json!({ "kind": "noScreenRecording", "message": "m" })
+            payload,
+            json!({
+                "id": "s1",
+                "title": "Entropy",
+                "topic": "Entropy",
+                "noteIds": ["concepts/entropy"],
+                "agent": "claude",
+                "createdAt": "2026-01-01T00:00:00Z",
+                "updatedAt": "2026-01-01T00:01:00Z",
+                "status": "thinking",
+                "targetLevel": 4,
+                "skills": [
+                    { "name": "Definition", "level": 2, "note": "concepts/entropy", "focus": true }
+                ],
+                "overall": 0.5,
+                "completed": false,
+                "error": null
+            })
         );
+
+        let (name, payload) = frontend_event(&Event::TutorDelta {
+            session_id: "s1".into(),
+            message_id: "m2".into(),
+            text: "What is".into(),
+        });
+        assert_eq!(name, "tutor:delta");
+        assert_eq!(
+            payload,
+            json!({ "sessionId": "s1", "messageId": "m2", "text": "What is" })
+        );
+
+        let (name, payload) = frontend_event(&Event::TutorMessageAdded {
+            session_id: "s1".into(),
+            message: TutorMessage {
+                id: "m2".into(),
+                role: TutorRole::Tutor,
+                text: "What is entropy?".into(),
+                created_at: "2026-01-01T00:01:00Z".into(),
+            },
+        });
+        assert_eq!(name, "tutor:message");
+        assert_eq!(
+            payload,
+            json!({
+                "sessionId": "s1",
+                "message": {
+                    "id": "m2",
+                    "role": "tutor",
+                    "text": "What is entropy?",
+                    "createdAt": "2026-01-01T00:01:00Z"
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn notices_serialize_for_the_ui() {
+        assert_eq!(
+            serde_json::to_value(Notice::new(NoticeKind::NoScreenRecording, "m")).unwrap(),
+            json!({
+                "kind": "noScreenRecording",
+                "message": "m",
+                "action": "grantScreenRecording"
+            })
+        );
+        // Only the missing permission has a one-click fix.
+        for kind in [
+            NoticeKind::ExcludedApp,
+            NoticeKind::OwnWindow,
+            NoticeKind::ScreenshotFailed,
+            NoticeKind::Failed,
+        ] {
+            let json = serde_json::to_value(Notice::new(kind, "m")).unwrap();
+            assert!(json["action"].is_null(), "{kind:?}");
+            assert!(json.as_object().unwrap().contains_key("action"));
+        }
     }
 }

@@ -2,6 +2,7 @@ import { Camera, Maximize2, Minus, MousePointer2, Plus, Search, X } from "lucide
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import ForceGraph2D, { type ForceGraphMethods } from "react-force-graph-2d";
 import { KindIcon } from "../components/NotePanel";
+import { ScreenRecordingBanner } from "../components/ScreenRecordingFix";
 import { Button, IconButton, Kbd, cx } from "../components/ui";
 import { api } from "../lib/api";
 import {
@@ -12,6 +13,7 @@ import {
   labelOpacity,
   linkEndId,
   nodeRadius,
+  nodeRings,
   tagCounts,
   toSimData,
   type GraphFilters,
@@ -22,6 +24,7 @@ import {
 import { plural } from "../lib/format";
 import { useApp } from "../lib/store";
 import { graphPalettes, type Theme } from "../lib/theme";
+import { masteryFraction } from "../lib/tutor";
 import type { SearchHit } from "../lib/types";
 
 declare global {
@@ -67,10 +70,11 @@ export function GraphScreen({ selectedId, theme, onOpenNote, onCloseNote, onCapt
   const maxDegree = useMemo(() => data.nodes.reduce((m, n) => Math.max(m, n.degree), 0), [data]);
   const tags = useMemo(() => tagCounts(graph?.nodes ?? []), [graph]);
   const counts = useMemo(() => {
-    const c = { concept: 0, source: 0, other: 0, due: 0 };
+    const c = { concept: 0, source: 0, other: 0, due: 0, tutored: 0 };
     for (const n of graph?.nodes ?? []) {
       c[n.kind]++;
       if (n.dueCards > 0) c.due++;
+      if (masteryFraction(n.mastery) !== null) c.tutored++;
     }
     return c;
   }, [graph]);
@@ -170,24 +174,41 @@ export function GraphScreen({ selectedId, theme, onOpenNote, onCloseNote, onCapt
   const paintNode = useCallback(
     (n: SimNode, ctx: CanvasRenderingContext2D, scale: number) => {
       if (n.x === undefined || n.y === undefined) return;
-      const r = nodeRadius(n.degree);
+      const rings = nodeRings(n, scale, n.id === selectedId);
       const dim = focusSet !== null && !focusSet.has(n.id);
       ctx.globalAlpha = dim ? 0.16 : 1;
       ctx.beginPath();
-      ctx.arc(n.x, n.y, r, 0, Math.PI * 2);
+      ctx.arc(n.x, n.y, rings.r, 0, Math.PI * 2);
       ctx.fillStyle = palette[n.kind];
       ctx.fill();
-      if (n.dueCards > 0) {
+      const mastery = masteryFraction(n.mastery);
+      if (rings.mastery !== null && mastery !== null) {
+        // A faint full ring, with an arc from 12 o'clock proportional to mastery / 5.
+        ctx.lineWidth = Math.max(1.1, 2 / scale);
         ctx.beginPath();
-        ctx.arc(n.x, n.y, r + Math.max(1.4, 2.4 / scale), 0, Math.PI * 2);
+        ctx.arc(n.x, n.y, rings.mastery, 0, Math.PI * 2);
+        ctx.strokeStyle = palette.masteryTrack;
+        ctx.stroke();
+        if (mastery > 0) {
+          ctx.beginPath();
+          ctx.arc(n.x, n.y, rings.mastery, -Math.PI / 2, -Math.PI / 2 + mastery * Math.PI * 2);
+          ctx.lineCap = mastery < 1 ? "round" : "butt";
+          ctx.strokeStyle = palette.mastery;
+          ctx.stroke();
+          ctx.lineCap = "butt";
+        }
+      }
+      if (rings.due !== null) {
+        ctx.beginPath();
+        ctx.arc(n.x, n.y, rings.due, 0, Math.PI * 2);
         ctx.lineWidth = Math.max(0.6, 1.1 / scale);
         ctx.strokeStyle = palette.due;
         ctx.stroke();
       }
-      if (n.id === selectedId) {
+      if (rings.selection !== null) {
         ctx.globalAlpha = 1;
         ctx.beginPath();
-        ctx.arc(n.x, n.y, r + Math.max(3.4, 5 / scale), 0, Math.PI * 2);
+        ctx.arc(n.x, n.y, rings.selection, 0, Math.PI * 2);
         ctx.lineWidth = Math.max(0.8, 1.5 / scale);
         ctx.strokeStyle = palette.selected;
         ctx.stroke();
@@ -237,7 +258,7 @@ export function GraphScreen({ selectedId, theme, onOpenNote, onCloseNote, onCapt
         else alpha = labelOpacity(scale, n.degree, maxDegree);
         if (alpha < 0.04) continue;
         const text = n.title.length > 34 ? n.title.slice(0, 33).trimEnd() + "…" : n.title;
-        const y = n.y + nodeRadius(n.degree) + (n.dueCards > 0 || n.id === selectedId ? 5 : 3) / Math.max(1, scale) + 1.5 / scale;
+        const y = n.y + nodeRings(n, scale, n.id === selectedId).outer + 3 / Math.max(1, scale) + 1.5 / scale;
         const half = ctx.measureText(text).width / 2 + pad;
         const box: [number, number, number, number] = [n.x - half, y - pad, n.x + half, y + px * 1.15 + pad];
         if (!forced && placed.some((b) => box[0] < b[2] && box[2] > b[0] && box[1] < b[3] && box[3] > b[1])) continue;
@@ -270,7 +291,9 @@ export function GraphScreen({ selectedId, theme, onOpenNote, onCloseNote, onCapt
   const hovered = hoverId ? known.current.get(hoverId) : null;
 
   return (
-    <div className="relative h-full min-w-0 flex-1 overflow-hidden bg-bg" data-testid="graph-screen">
+    <div className="flex h-full min-w-0 flex-1 flex-col bg-bg" data-testid="graph-screen">
+      <ScreenRecordingBanner />
+      <div className="relative min-h-0 flex-1 overflow-hidden">
       <div ref={wrap} className={cx("absolute inset-0", hoverId && "cursor-pointer")} data-testid="graph-canvas">
         {hasGraph && size && (
           <ForceGraph2D<SimNode, SimLink>
@@ -360,12 +383,22 @@ export function GraphScreen({ selectedId, theme, onOpenNote, onCloseNote, onCapt
                   · {plural(hovered.degree, "link")}
                   {hovered.cardCount > 0 && ` · ${plural(hovered.cardCount, "card")}`}
                   {hovered.dueCards > 0 && ` · ${hovered.dueCards} due`}
+                  {masteryFraction(hovered.mastery) !== null && ` · mastery ${hovered.mastery}/5`}
                 </span>
               </span>
             ) : (
               <span data-testid="graph-summary">
                 {plural(data.nodes.length, "note")} · {plural(data.links.length, "link")}
                 {filtersActive(filters) && ` (of ${graph.nodes.length})`}
+              </span>
+            )}
+            {!hovered && counts.tutored > 0 && (
+              <span className="flex shrink-0 items-center gap-1.5" data-testid="mastery-legend" title="The arc around a note shows the highest level a tutor session recorded for it, out of 5">
+                <svg viewBox="0 0 14 14" className="h-3.5 w-3.5" aria-hidden="true">
+                  <circle cx="7" cy="7" r="5" fill="none" stroke={palette.masteryTrack} strokeWidth="2" />
+                  <path d="M7 2 A5 5 0 1 1 2 7" fill="none" stroke={palette.mastery} strokeWidth="2" strokeLinecap="round" />
+                </svg>
+                tutor mastery
               </span>
             )}
           </div>
@@ -421,15 +454,13 @@ export function GraphScreen({ selectedId, theme, onOpenNote, onCloseNote, onCapt
                 <MousePointer2 className="h-3.5 w-3.5" /> or shake the mouse over what you are reading
               </span>
             </div>
-            {status && !status.permissions.screenRecording && (
-              <p className="mt-5 rounded-md bg-warn-soft px-3 py-2 text-[12.5px] text-warn">Screen Recording permission is not granted yet, so captures cannot take a screenshot. Grant it in Settings.</p>
-            )}
             {status && !status.activeAgent && (
-              <p className="mt-2 rounded-md bg-warn-soft px-3 py-2 text-[12.5px] text-warn">No agent CLI was found. Captures will wait in the inbox until Claude Code or Codex is installed.</p>
+              <p className="mt-5 rounded-md bg-warn-soft px-3 py-2 text-[12.5px] text-warn">No agent CLI was found. Captures will wait in the inbox until Claude Code or Codex is installed.</p>
             )}
           </div>
         </div>
       )}
+      </div>
     </div>
   );
 }
@@ -573,7 +604,7 @@ function GraphSearch({ onPick }: { onPick: (id: string) => void }) {
           aria-expanded={open && hits !== null}
           aria-controls="graph-search-results"
           data-testid="graph-search"
-          className="min-w-0 flex-1 bg-transparent text-[13px] outline-none placeholder:text-faint"
+          className="no-ring min-w-0 flex-1 bg-transparent text-[13px] outline-none placeholder:text-faint"
         />
         {!query && <Kbd>/</Kbd>}
       </div>

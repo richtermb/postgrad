@@ -10,6 +10,7 @@ const node = (id: string, over: Partial<GraphNode> = {}): GraphNode => ({
   cardCount: 0,
   dueCards: 0,
   degree: 1,
+  mastery: null,
   ...over,
 });
 

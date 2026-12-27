@@ -53,6 +53,9 @@ export type GraphPalette = {
   source: string;
   other: string;
   due: string;
+  /** Tutor mastery arc around a node, and the faint full ring behind it. */
+  mastery: string;
+  masteryTrack: string;
   link: string;
   linkActive: string;
   label: string;
@@ -66,6 +69,8 @@ export const graphPalettes: Record<Theme, GraphPalette> = {
     source: "#e0b064",
     other: "#8b8e99",
     due: "#f2857f",
+    mastery: "#6fca8f",
+    masteryTrack: "rgba(111,202,143,0.24)",
     link: "rgba(166,169,180,0.20)",
     linkActive: "rgba(196,203,255,0.75)",
     label: "#d9dbe2",
@@ -77,6 +82,8 @@ export const graphPalettes: Record<Theme, GraphPalette> = {
     source: "#b0660c",
     other: "#7c7f88",
     due: "#cf4037",
+    mastery: "#1f8a4c",
+    masteryTrack: "rgba(31,138,76,0.22)",
     link: "rgba(60,64,80,0.20)",
     linkActive: "rgba(54,64,173,0.75)",
     label: "#2a2c33",

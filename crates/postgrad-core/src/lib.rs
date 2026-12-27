@@ -17,6 +17,7 @@ pub mod notes;
 pub mod settings;
 pub mod shake;
 pub mod srs;
+pub mod tutor;
 pub mod vault;
 
 pub use agent::{AgentKind, AgentRun, DetectedAgents, Permissions, RunKind, RunStatus, Status};
@@ -28,4 +29,5 @@ pub use notes::{BrokenLink, Graph, GraphEdge, GraphNode, Note, NoteKind, NoteRef
 pub use settings::{AgentPreference, AppConfig, Settings};
 pub use shake::{Sensitivity, ShakeConfig, ShakeDetector, ShakeEvent};
 pub use srs::{Card, CardState, ReviewStats, SyncReport};
+pub use tutor::{TutorMessage, TutorRole, TutorSession, TutorSkill, TutorStatus, TutorTranscript};
 pub use vault::Vault;

@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use super::runner::Stream;
 use super::AgentKind;
+use crate::vault::display_relative;
 
 const MAX_PROGRESS_CHARS: usize = 200;
 const TAIL_LINES: usize = 5;
@@ -17,6 +18,8 @@ const TAIL_LINES: usize = 5;
 pub struct StreamParser {
     kind: AgentKind,
     vault: PathBuf,
+    /// The vault with symlinks resolved: agents report resolved paths.
+    canonical_vault: Option<PathBuf>,
     summary: Option<String>,
     error: Option<String>,
     stdout_tail: VecDeque<String>,
@@ -54,6 +57,7 @@ impl StreamParser {
         Self {
             kind,
             vault: vault.to_path_buf(),
+            canonical_vault: std::fs::canonicalize(vault).ok(),
             summary: None,
             error: None,
             stdout_tail: VecDeque::new(),
@@ -108,11 +112,11 @@ impl StreamParser {
     }
 
     fn rel(&self, path: &str) -> String {
-        let path = Path::new(path);
-        path.strip_prefix(&self.vault)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/")
+        display_relative(
+            &self.vault,
+            self.canonical_vault.as_deref(),
+            Path::new(path),
+        )
     }
 
     fn claude_event(&mut self, event: &Value) -> Vec<String> {
@@ -231,7 +235,12 @@ impl StreamParser {
                     }
                     "error" => {
                         if let Some(message) = text_of(&item["message"]) {
-                            lines.push(format!("Error: {}", clip(message, MAX_PROGRESS_CHARS)));
+                            // Error items are non-fatal; some are only warnings.
+                            let label = match item["severity"].as_str() {
+                                Some("warning") => "Warning",
+                                _ => "Error",
+                            };
+                            lines.push(format!("{label}: {}", clip(message, MAX_PROGRESS_CHARS)));
                         }
                     }
                     _ => {}
@@ -459,6 +468,43 @@ mod tests {
         );
         assert_eq!(p.summary().unwrap(), "Added Entropy with 5 cards.");
         assert!(!p.reported_error());
+    }
+
+    #[test]
+    fn codex_error_items_are_not_failures() {
+        let mut p = codex();
+        assert_eq!(
+            out(&mut p, json!({"type":"item.completed","item":{"id":"item_0","type":"error","message":"model rerouted","severity":"warning"}})).unwrap(),
+            "Warning: model rerouted"
+        );
+        assert_eq!(
+            out(&mut p, json!({"type":"item.completed","item":{"id":"item_1","type":"error","message":"tool failed"}})).unwrap(),
+            "Error: tool failed"
+        );
+        assert!(!p.reported_error());
+    }
+
+    /// The vault is reached through a symlink (as the macOS temp dir is) and
+    /// the agent reports resolved paths.
+    #[cfg(unix)]
+    #[test]
+    fn paths_are_vault_relative_through_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let real = base.join("real");
+        std::fs::create_dir_all(real.join("concepts")).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let mut p = StreamParser::new(AgentKind::Claude, &link);
+        let write = |path: &Path| json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"Write","input":{"file_path":path}}]}});
+        assert_eq!(
+            out(&mut p, write(&real.join("concepts/x.md"))).unwrap(),
+            "Writing concepts/x.md"
+        );
+        assert_eq!(
+            out(&mut p, write(&link.join("concepts/x.md"))).unwrap(),
+            "Writing concepts/x.md"
+        );
     }
 
     #[test]

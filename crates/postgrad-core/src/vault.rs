@@ -103,9 +103,48 @@ impl Vault {
     }
 
     /// Path shown to humans and agents: relative to the vault when inside it.
+    ///
+    /// The vault and the path may each be spelled through a symlink (on macOS
+    /// `/var` is a link to `/private/var`, and an agent reports the resolved
+    /// form), so both spellings of both are compared.
     pub fn display_path(&self, path: &Path) -> String {
-        let rel = path.strip_prefix(&self.root).unwrap_or(path);
-        rel.to_string_lossy().replace('\\', "/")
+        let canonical_root = fs::canonicalize(&self.root).ok();
+        display_relative(&self.root, canonical_root.as_deref(), path)
+    }
+}
+
+/// `path` relative to `root` when it lies inside it, whichever of the two is
+/// spelled through a symlink; otherwise `path` unchanged. Forward slashes.
+/// `canonical_root` is `root` with symlinks resolved, when that is known.
+pub(crate) fn display_relative(root: &Path, canonical_root: Option<&Path>, path: &Path) -> String {
+    let roots = || std::iter::once(root).chain(canonical_root);
+    let strip = |candidate: &Path| {
+        roots().find_map(|root| candidate.strip_prefix(root).ok().map(Path::to_path_buf))
+    };
+    let rel = strip(path)
+        .or_else(|| {
+            // Only an absolute path can be inside the vault under another
+            // spelling; a relative one is already relative to it.
+            path.is_absolute()
+                .then(|| resolve_existing_prefix(path))
+                .flatten()
+                .and_then(|resolved| strip(&resolved))
+        })
+        .unwrap_or_else(|| path.to_path_buf());
+    rel.to_string_lossy().replace('\\', "/")
+}
+
+/// Resolves the symlinks in the longest part of `path` that exists, and
+/// appends the rest unchanged: an agent announces a file before writing it.
+fn resolve_existing_prefix(path: &Path) -> Option<PathBuf> {
+    let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
+    let mut current = path;
+    loop {
+        if let Ok(resolved) = fs::canonicalize(current) {
+            return Some(rest.iter().rev().fold(resolved, |acc, part| acc.join(part)));
+        }
+        rest.push(current.file_name()?);
+        current = current.parent()?;
     }
 }
 
@@ -327,6 +366,57 @@ mod tests {
             "concepts/x.md"
         );
         assert_eq!(vault.display_path(Path::new("/other/x.md")), "/other/x.md");
+    }
+
+    /// The macOS temp-dir case (`/var` -> `/private/var`), reproduced with a
+    /// symlink: the vault is opened through one spelling and the agent
+    /// reports paths in the other.
+    #[cfg(unix)]
+    #[test]
+    fn display_paths_see_through_a_symlinked_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let real = base.join("real-vault");
+        fs::create_dir_all(real.join("concepts")).unwrap();
+        fs::write(real.join("concepts/x.md"), "# X").unwrap();
+        let link = base.join("link-vault");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        // Vault given through the link; paths reported resolved.
+        let vault = Vault::new(&link);
+        assert_eq!(
+            vault.display_path(&real.join("concepts/x.md")),
+            "concepts/x.md"
+        );
+        assert_eq!(
+            vault.display_path(&link.join("concepts/x.md")),
+            "concepts/x.md"
+        );
+        // A file that does not exist yet (announced before it is written).
+        assert_eq!(
+            vault.display_path(&real.join("concepts/new/y.md")),
+            "concepts/new/y.md"
+        );
+        // Vault given resolved; paths reported through the link.
+        let vault = Vault::new(&real);
+        assert_eq!(
+            vault.display_path(&link.join("concepts/x.md")),
+            "concepts/x.md"
+        );
+        assert_eq!(
+            vault.display_path(&link.join("sources/not-yet.md")),
+            "sources/not-yet.md"
+        );
+        // Outside the vault, and relative paths, are left alone.
+        let outside = base.join("elsewhere.md");
+        assert_eq!(
+            vault.display_path(&outside),
+            outside.to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            vault.display_path(Path::new("concepts/x.md")),
+            "concepts/x.md"
+        );
     }
 
     #[test]
