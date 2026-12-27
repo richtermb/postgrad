@@ -1,0 +1,20 @@
+postgrad
+https://github.com/richtermb/postgrad
+
+Portions of this repository are derived from screenpipe
+(https://github.com/screenpipe/screenpipe),
+Copyright (c) 2024-2026 Negentropy Labs, Inc. (dba Screenpipe). All rights reserved.
+
+Derived portion: crates/postgrad-a11y, which is a reduced and modified copy of
+screenpipe's accessibility crate. Each derived source file carries a header
+line that says so.
+
+The derived portions remain under the Screenpipe Commercial License, which is
+reproduced unchanged in LICENSE.md. That license permits free use for
+personal, non-commercial use, for non-profit, educational or research use, and
+for evaluation, development and testing for up to seven days. Commercial use
+requires a commercial license from the licensor. LICENSE.md is the
+authoritative text.
+
+postgrad is an independent project and is not affiliated with or endorsed by
+Negentropy Labs, Inc. or screenpipe.
