@@ -1,0 +1,42 @@
+# postgrad — derived from screenpipe (https://github.com/screenpipe/screenpipe); see LICENSE.md
+
+[package]
+name = "postgrad-a11y"
+version = "0.1.0"
+edition = "2021"
+description = "One-shot macOS accessibility read of the focused window (app, title, URL, document path, text) for postgrad. Derived from screenpipe's accessibility crate."
+repository = "https://github.com/richtermb/postgrad"
+license-file = "../../LICENSE.md"
+publish = false
+
+[lib]
+name = "postgrad_a11y"
+
+[dependencies]
+anyhow = "1.0"
+tracing = "0.1.40"
+chrono = { version = "0.4", features = ["serde"] }
+serde = { version = "1.0", features = ["derive"] }
+parking_lot = "0.12"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# cidre's default `full` feature set stays on: the crate does not compile with
+# `default-features = false` and only these four (unresolved `crate::blocks` /
+# `crate::ca` imports at this rev), so the list below just documents what the
+# walker actually uses.
+cidre = { git = "https://github.com/yury/cidre.git", rev = "8d0f7307d201d75328ed82ea0d4ca7bb0a649716", features = ["ax", "cg", "ns", "app"] }
+objc2 = "0.6"
+# Window-server frontmost-app query (CGWindowList) — the run-loop-free
+# source of truth the focused-app resolver cross-checks AX focus against.
+core-foundation = "0.10"
+core-graphics = { version = "0.24", features = ["highsierra"] }
+# In-process NSAppleScript for the Arc browser-URL fallback (tree/macos.rs).
+# Class-gated features keep this to just NSAppleScript + its Apple Event
+# descriptor result type.
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSDictionary", "NSAppleScript", "NSAppleEventDescriptor"] }
+
+[dev-dependencies]
+serde_json = "1.0"
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+libc = "0.2"
