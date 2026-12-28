@@ -14,7 +14,7 @@ use crate::cards::{parse_cards, ParsedCard};
 use crate::error::{Error, Result};
 use crate::frontmatter;
 use crate::srs::Card;
-use crate::vault::{Vault, CONCEPTS_DIR, CONVENTION_FILES, INBOX_DIR, SOURCES_DIR};
+use crate::vault::{atomic_write, Vault, CONCEPTS_DIR, CONVENTION_FILES, INBOX_DIR, SOURCES_DIR};
 
 pub const SEARCH_LIMIT: usize = 20;
 const SNIPPET_CHARS: usize = 160;
@@ -66,6 +66,64 @@ pub struct NoteRef {
     pub title: String,
 }
 
+/// Where a note's content was learned from: one entry of the `sources` list
+/// in its frontmatter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteSource {
+    pub title: String,
+    pub url: Option<String>,
+    /// Id of the inbox capture that led to it.
+    pub capture: Option<String>,
+}
+
+/// Reads the `sources` list of a note's frontmatter. Entries are maps with
+/// `title`, `url` and `capture`; a bare string is taken as a title (or as
+/// the URL, when it is one). Entries with neither a title nor a URL are
+/// dropped.
+pub fn parse_sources(frontmatter: &Map<String, Value>) -> Vec<NoteSource> {
+    let is_url = |text: &str| text.starts_with("http://") || text.starts_with("https://");
+    let from_text = |text: &str| {
+        let text = text.trim();
+        (!text.is_empty()).then(|| NoteSource {
+            title: text.to_string(),
+            url: is_url(text).then(|| text.to_string()),
+            capture: None,
+        })
+    };
+    let entries: Vec<&Value> = match frontmatter.get("sources") {
+        Some(Value::Array(items)) => items.iter().collect(),
+        Some(other) => vec![other],
+        None => Vec::new(),
+    };
+    let mut sources: Vec<NoteSource> = Vec::new();
+    for entry in entries {
+        let source = match entry {
+            Value::String(text) => from_text(text),
+            Value::Object(map) => {
+                let url = frontmatter::get_string(map, "url");
+                let title = frontmatter::get_string(map, "title")
+                    .or_else(|| frontmatter::get_string(map, "name"))
+                    .or_else(|| url.clone());
+                // `capture` may be a list when one source was captured twice.
+                let capture = frontmatter::get_list(map, "capture").into_iter().next();
+                title.map(|title| NoteSource {
+                    title,
+                    url,
+                    capture,
+                })
+            }
+            _ => None,
+        };
+        if let Some(source) = source {
+            if !sources.contains(&source) {
+                sources.push(source);
+            }
+        }
+    }
+    sources
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Note {
@@ -77,6 +135,9 @@ pub struct Note {
     /// Body without the frontmatter block.
     pub markdown: String,
     pub frontmatter: Map<String, Value>,
+    /// Where the note's content was learned from (frontmatter `sources`).
+    #[serde(default)]
+    pub sources: Vec<NoteSource>,
     pub links: Vec<NoteRef>,
     pub backlinks: Vec<NoteRef>,
     pub cards: Vec<Card>,
@@ -117,17 +178,17 @@ pub struct ParsedNote {
     pub cards: Vec<ParsedCard>,
 }
 
-fn wikilink_re() -> &'static Regex {
+pub(crate) fn wikilink_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"\[\[([^\[\]\n]+)\]\]").unwrap())
 }
 
-fn mdlink_re() -> &'static Regex {
+pub(crate) fn mdlink_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"\[[^\]\n]*\]\(<?([^)\s>#]+\.md)(?:#[^)\s>]*)?>?\)").unwrap())
 }
 
-fn inline_code_re() -> &'static Regex {
+pub(crate) fn inline_code_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"`[^`\n]*`").unwrap())
 }
@@ -167,11 +228,45 @@ pub fn extract_links(body: &str) -> Vec<String> {
             if href.contains("://") {
                 continue;
             }
-            let decoded = href.replace("%20", " ");
+            let decoded = percent_decode(href);
             push(decoded.trim_end_matches(".md").to_string());
         }
     }
     targets
+}
+
+/// Whether a line opens or closes a fenced code block.
+pub(crate) fn is_fence(line: &str) -> bool {
+    let start = line.trim_start();
+    start.starts_with("```") || start.starts_with("~~~")
+}
+
+/// Decodes `%XX` escapes (as in the address of a Markdown link). Text that
+/// does not decode to UTF-8 is returned as it is.
+pub(crate) fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        match (bytes[i], bytes.get(i + 1), bytes.get(i + 2)) {
+            (b'%', Some(&hi), Some(&lo)) if hex(hi).is_some() && hex(lo).is_some() => {
+                out.push((hex(hi).unwrap() * 16 + hex(lo).unwrap()) as u8);
+                i += 3;
+            }
+            (byte, _, _) => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
+}
+
+/// The form under which names are compared: NFC, lowercase, trimmed.
+pub(crate) fn name_key(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    name.trim().nfc().collect::<String>().to_lowercase()
 }
 
 fn first_h1(body: &str) -> Option<String> {
@@ -189,7 +284,7 @@ fn kind_of(id: &str) -> NoteKind {
     }
 }
 
-fn stem_of(id: &str) -> &str {
+pub(crate) fn stem_of(id: &str) -> &str {
     id.rsplit('/').next().unwrap_or(id)
 }
 
@@ -222,7 +317,7 @@ pub fn parse_note(id: &str, path: PathBuf, text: &str) -> ParsedNote {
 }
 
 /// Collapses `a/./b/../c` style paths into plain ids.
-fn normalize_path(path: &str) -> String {
+pub(crate) fn normalize_path(path: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
     for part in path.split('/') {
         match part {
@@ -291,7 +386,7 @@ impl VaultIndex {
         let mut by_id = HashMap::new();
         let mut by_name: HashMap<String, usize> = HashMap::new();
         for (i, note) in notes.iter().enumerate() {
-            by_id.insert(note.id.to_lowercase(), i);
+            by_id.insert(name_key(&note.id), i);
         }
         // Precedence: file name, then title, then alias. Within one level,
         // concepts win over sources, which win over other notes.
@@ -310,7 +405,7 @@ impl VaultIndex {
                     _ => note.aliases.iter().map(String::as_str).collect(),
                 };
                 for name in names {
-                    let key = name.trim().to_lowercase();
+                    let key = name_key(name);
                     if !key.is_empty() {
                         by_name.entry(key).or_insert(i);
                     }
@@ -346,38 +441,74 @@ impl VaultIndex {
         index
     }
 
+    /// A name with no path in it, as a file stem, title or alias. Links
+    /// are often written with hyphens for spaces or the other way round.
+    fn by_name(&self, name: &str) -> Option<usize> {
+        self.by_name
+            .get(name)
+            .or_else(|| self.by_name.get(&name.replace('-', " ")))
+            .or_else(|| self.by_name.get(&name.replace(' ', "-")))
+            .copied()
+    }
+
     /// Resolves a link target written in note `from_id`.
     fn resolve(&self, target: &str, from_id: &str) -> Option<usize> {
-        let target = target.trim().trim_end_matches(".md").replace('\\', "/");
-        let lower = target.to_lowercase();
+        let target = target.trim().replace('\\', "/");
+        let target = target
+            .strip_suffix(".md")
+            .or_else(|| target.strip_suffix(".MD"))
+            .unwrap_or(&target);
+        let lower = name_key(target);
         if lower.contains('/') {
             let dir = from_id.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
-            let relative = normalize_path(&format!("{}/{}", dir.to_lowercase(), lower));
+            let relative = normalize_path(&format!("{}/{}", name_key(dir), lower));
             let absolute = normalize_path(&lower);
             return self
                 .by_id
                 .get(&absolute)
                 .or_else(|| self.by_id.get(&relative))
-                .or_else(|| self.by_name.get(stem_of(&absolute)))
-                .copied();
+                .copied()
+                // The note may have been renamed since: its old file name
+                // is one of its aliases.
+                .or_else(|| self.by_name(stem_of(&absolute)));
         }
-        self.by_name
-            .get(&lower)
-            // Wikilinks are often written with the slug or with the spaced
-            // title interchangeably.
-            .or_else(|| self.by_name.get(&lower.replace('-', " ")))
-            .or_else(|| self.by_name.get(&lower.replace(' ', "-")))
-            .copied()
+        self.by_name(&lower)
+    }
+
+    /// The note a `[[link]]` or relative Markdown link written in note
+    /// `from_id` leads to: by path, file name, title or alias, ignoring
+    /// case.
+    pub fn resolve_link(&self, target: &str, from_id: &str) -> Option<&ParsedNote> {
+        self.resolve(target, from_id).map(|i| &self.notes[i])
     }
 
     pub fn notes(&self) -> &[ParsedNote] {
         &self.notes
     }
 
+    /// The note with exactly this id (ignoring case and a `.md` suffix).
     pub fn get(&self, id: &str) -> Option<&ParsedNote> {
         self.by_id
-            .get(&id.trim().trim_end_matches(".md").to_lowercase())
+            .get(&name_key(id.trim().trim_end_matches(".md")))
             .map(|&i| &self.notes[i])
+    }
+
+    /// The note a reference written by an agent or a person, or stored by
+    /// an earlier version, means: an id (with or without `.md`), else a
+    /// `[[wikilink]]`, title, alias or file name. An id whose file was
+    /// renamed still finds the note, through the alias the rename left.
+    pub fn find(&self, reference: &str) -> Option<&ParsedNote> {
+        let reference = reference
+            .trim()
+            .trim_start_matches("[[")
+            .trim_end_matches("]]")
+            .trim()
+            .trim_start_matches("./");
+        // `[[Target#Heading|label]]`
+        let reference = reference.split(['|', '#']).next().unwrap_or_default();
+        let reference = reference.trim().trim_end_matches('\\').trim();
+        self.get(reference)
+            .or_else(|| self.resolve(reference, "").map(|i| &self.notes[i]))
     }
 
     pub fn broken_links(&self) -> &[BrokenLink] {
@@ -440,7 +571,7 @@ impl VaultIndex {
     pub fn note(&self, id: &str, cards: Vec<Card>) -> Result<Note> {
         let &i = self
             .by_id
-            .get(&id.trim().trim_end_matches(".md").to_lowercase())
+            .get(&name_key(id.trim().trim_end_matches(".md")))
             .ok_or_else(|| Error::NotFound(format!("note {id}")))?;
         let note = &self.notes[i];
         Ok(Note {
@@ -450,6 +581,7 @@ impl VaultIndex {
             path: note.path.to_string_lossy().into_owned(),
             markdown: note.body.clone(),
             frontmatter: note.frontmatter.clone(),
+            sources: parse_sources(&note.frontmatter),
             links: self.refs(&self.outgoing[i]),
             backlinks: self.refs(&self.incoming[i]),
             cards,
@@ -513,6 +645,72 @@ impl VaultIndex {
             })
             .collect()
     }
+}
+
+/// Whether a note's frontmatter asks for the note to be removed
+/// (`trash: true`).
+fn marked_for_trash(frontmatter: &Map<String, Value>) -> bool {
+    match frontmatter.get("trash") {
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::String(text)) => {
+            matches!(text.trim().to_ascii_lowercase().as_str(), "true" | "yes")
+        }
+        _ => false,
+    }
+}
+
+/// The text of a note without the `trash:` line of its frontmatter, so that
+/// a note moved back out of the trash stays where it is put.
+fn without_trash_flag(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    // 0 before the frontmatter, 1 inside it, 2 after it.
+    let mut part = 0;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_end();
+        match part {
+            0 if trimmed.trim_start_matches('\u{feff}') == "---" => part = 1,
+            0 => part = 2,
+            1 if trimmed == "---" || trimmed == "..." => part = 2,
+            1 if line.starts_with("trash:") => continue,
+            _ => {}
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+/// Moves a note's file into `.trash/`, keeping its path below the vault and
+/// never overwriting what is already there. `text` is what the file in the
+/// trash is to contain. Returns the vault-relative path it got.
+pub(crate) fn move_to_trash(vault: &Vault, note: &ParsedNote, text: &str) -> Result<String> {
+    let mut rel = format!("{}.md", note.id);
+    let mut n = 1;
+    while vault.trash_dir().join(&rel).exists() {
+        n += 1;
+        rel = format!("{}-{n}.md", note.id);
+    }
+    atomic_write(&vault.trash_dir().join(&rel), text.as_bytes())?;
+    fs::remove_file(&note.path)?;
+    Ok(format!("{}/{rel}", crate::vault::TRASH_DIR))
+}
+
+/// Moves every note whose frontmatter says `trash: true` into `.trash/`
+/// (keeping its path below the vault, and never overwriting what is already
+/// there). This is how an agent removes a note: it has no way to delete a
+/// file. Returns the ids of the notes that were moved.
+pub fn sweep_trash(vault: &Vault) -> Result<Vec<String>> {
+    let mut moved = Vec::new();
+    for note in VaultIndex::scan(vault)?.notes() {
+        if !marked_for_trash(&note.frontmatter) {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&note.path) else {
+            continue;
+        };
+        move_to_trash(vault, note, &without_trash_flag(&text))?;
+        moved.push(note.id.clone());
+    }
+    Ok(moved)
 }
 
 /// A one-line excerpt of the body around the first occurrence of `needle`
@@ -864,5 +1062,112 @@ mod tests {
         assert!(snippet.starts_with('…') && snippet.ends_with('…'));
         assert!(snippet.chars().count() <= SNIPPET_CHARS + 2);
         assert!(!snippet.contains('\n') && !snippet.contains("# N"));
+    }
+
+    #[test]
+    fn sources_are_read_from_frontmatter_in_every_shape() {
+        let (_dir, vault) = sample();
+        write(
+            &vault,
+            "concepts/hugo-chavez.md",
+            "---\ntitle: Hugo Chávez\nsources:\n  - title: \"Hugo Chávez — Wikipedia\"\n    url: https://en.wikipedia.org/wiki/Hugo_Ch%C3%A1vez\n    capture: 20260101T000000-0000000001\n  - title: A biography\n  - Lecture notes\n  - https://example.org/page\n  - url: https://example.org/only-url\n  - capture: [c1, c2]\n  - 42\n---\n\n# Hugo Chávez\n",
+        );
+        let index = VaultIndex::scan(&vault).unwrap();
+        let note = index.note("concepts/hugo-chavez", Vec::new()).unwrap();
+        let json = serde_json::to_value(&note).unwrap();
+        assert_eq!(
+            json["sources"],
+            serde_json::json!([
+                {
+                    "title": "Hugo Chávez — Wikipedia",
+                    "url": "https://en.wikipedia.org/wiki/Hugo_Ch%C3%A1vez",
+                    "capture": "20260101T000000-0000000001"
+                },
+                { "title": "A biography", "url": null, "capture": null },
+                { "title": "Lecture notes", "url": null, "capture": null },
+                {
+                    "title": "https://example.org/page",
+                    "url": "https://example.org/page",
+                    "capture": null
+                },
+                {
+                    "title": "https://example.org/only-url",
+                    "url": "https://example.org/only-url",
+                    "capture": null
+                }
+            ])
+        );
+        // No `sources`, or a single string.
+        let bit = index.note("concepts/bit", Vec::new()).unwrap();
+        assert!(bit.sources.is_empty());
+        assert_eq!(
+            serde_json::to_value(&bit).unwrap()["sources"],
+            serde_json::json!([])
+        );
+        let doc = frontmatter::parse("---\nsources: Some book\n---\n");
+        assert_eq!(parse_sources(&doc.frontmatter)[0].title, "Some book");
+    }
+
+    #[test]
+    fn find_accepts_ids_wikilinks_titles_and_aliases() {
+        let (_dir, vault) = sample();
+        let index = VaultIndex::scan(&vault).unwrap();
+        for reference in [
+            "concepts/shannon-entropy",
+            "Concepts/Shannon-Entropy.md",
+            "./concepts/shannon-entropy.md",
+            "[[Shannon entropy]]",
+            "Information entropy",
+            "shannon-entropy",
+        ] {
+            assert_eq!(
+                index.find(reference).map(|n| n.id.as_str()),
+                Some("concepts/shannon-entropy"),
+                "{reference}"
+            );
+        }
+        assert!(index.find("concepts/nope").is_none());
+        assert!(index.find("").is_none());
+    }
+
+    #[test]
+    fn notes_marked_trash_are_moved_out_of_the_graph_and_kept() {
+        let (_dir, vault) = sample();
+        write(
+            &vault,
+            "concepts/dup.md",
+            "---\ntitle: Dup\ntrash: true\ntags: [x]\n---\n\n# Dup\n\ntrash: true stays in the body\n",
+        );
+        write(&vault, "sources/old.md", "---\ntrash: \"yes\"\n---\nOld.\n");
+        write(
+            &vault,
+            "concepts/keep.md",
+            "---\ntrash: false\n---\nKeep.\n",
+        );
+        write(&vault, "concepts/body-only.md", "trash: true\n");
+        // Something is already in the trash under the same name.
+        write(&vault, ".trash/concepts/dup.md", "earlier\n");
+
+        let moved = sweep_trash(&vault).unwrap();
+        assert_eq!(moved, ["concepts/dup", "sources/old"]);
+        assert!(!vault.root().join("concepts/dup.md").exists());
+        assert!(!vault.root().join("sources/old.md").exists());
+        assert_eq!(
+            fs::read_to_string(vault.root().join(".trash/concepts/dup.md")).unwrap(),
+            "earlier\n"
+        );
+        assert_eq!(
+            fs::read_to_string(vault.root().join(".trash/concepts/dup-2.md")).unwrap(),
+            "---\ntitle: Dup\ntags: [x]\n---\n\n# Dup\n\ntrash: true stays in the body\n"
+        );
+        assert!(vault.root().join(".trash/sources/old.md").is_file());
+
+        let index = VaultIndex::scan(&vault).unwrap();
+        assert!(index.get("concepts/dup").is_none());
+        assert!(index.get("concepts/keep").is_some());
+        assert!(index.get("concepts/body-only").is_some());
+        // Nothing in the trash is a note, and a second sweep moves nothing.
+        assert!(index.notes().iter().all(|n| !n.id.starts_with(".trash")));
+        assert!(sweep_trash(&vault).unwrap().is_empty());
     }
 }

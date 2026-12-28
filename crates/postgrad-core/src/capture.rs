@@ -10,13 +10,14 @@ use serde_json::{Map, Value};
 
 use crate::error::{Error, Result};
 use crate::frontmatter;
+use crate::notes::VaultIndex;
 use crate::vault::{atomic_write, Vault};
 
 /// A repeat capture of the same page within this window returns the existing
 /// pending capture instead of creating a new one.
 pub const DEDUP_WINDOW_SECS: i64 = 60;
 
-const FIELD_ORDER: [&str; 9] = [
+const FIELD_ORDER: [&str; 10] = [
     "id",
     "captured_at",
     "app",
@@ -26,6 +27,7 @@ const FIELD_ORDER: [&str; 9] = [
     "screenshot",
     "status",
     "error",
+    "notes",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +67,8 @@ pub struct Capture {
     pub id: String,
     /// RFC 3339, UTC.
     pub captured_at: String,
+    /// The window title at first; the agent replaces it with a title of
+    /// what was captured. Empty when neither is known.
     pub title: String,
     pub app: String,
     pub url: Option<String>,
@@ -75,6 +79,84 @@ pub struct Capture {
     pub chars: usize,
     pub status: CaptureStatus,
     pub error: Option<String>,
+    /// Ids of the vault notes the agent wrote or extended for this capture
+    /// (frontmatter `notes`). As read from the file these are whatever the
+    /// agent wrote; [`resolve_notes`] makes them canonical ids of notes that
+    /// exist.
+    #[serde(default)]
+    pub notes: Vec<String>,
+}
+
+/// Replaces the `notes` of each capture by the canonical ids of the notes
+/// they refer to, in order and without repeats, dropping references to notes
+/// that do not exist.
+pub fn resolve_notes(captures: &mut [Capture], index: &VaultIndex) {
+    for capture in captures {
+        let mut ids: Vec<String> = Vec::new();
+        for reference in &capture.notes {
+            if let Some(note) = index.find(reference) {
+                if !ids.contains(&note.id) {
+                    ids.push(note.id.clone());
+                }
+            }
+        }
+        capture.notes = ids;
+    }
+}
+
+/// Rewrites the `notes` list in the frontmatter of every capture so that
+/// each entry that refers to a note is that note's canonical id (the agent
+/// writes the list by hand, and notes get renamed). Entries that match no
+/// note are kept as they are. Returns the ids of the captures changed.
+pub fn canonicalize_notes(vault: &Vault, index: &VaultIndex) -> Result<Vec<String>> {
+    let entries = match fs::read_dir(vault.inbox_dir()) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err.into()),
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "md"))
+        .collect();
+    paths.sort();
+    let mut changed = Vec::new();
+    for path in paths {
+        let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        if validate_id(id).is_err() {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let mut doc = frontmatter::parse(&raw);
+        let written = frontmatter::get_list(&doc.frontmatter, "notes");
+        let mut canonical: Vec<String> = Vec::new();
+        for reference in &written {
+            let id = match index.find(reference) {
+                Some(note) => note.id.clone(),
+                None => reference.clone(),
+            };
+            if !canonical.contains(&id) {
+                canonical.push(id);
+            }
+        }
+        if canonical == written {
+            continue;
+        }
+        doc.frontmatter.insert(
+            "notes".into(),
+            Value::Array(canonical.into_iter().map(Value::String).collect()),
+        );
+        atomic_write(
+            &path,
+            frontmatter::render(&doc.frontmatter, &FIELD_ORDER, doc.body.trim()).as_bytes(),
+        )?;
+        changed.push(id.to_string());
+    }
+    Ok(changed)
 }
 
 /// What the capture layer hands over when the user shakes the mouse.
@@ -269,6 +351,7 @@ fn read(vault: &Vault, path: &Path) -> Option<Capture> {
         } else {
             None
         },
+        notes: frontmatter::get_list(fm, "notes"),
     })
 }
 
@@ -426,6 +509,81 @@ mod tests {
         assert_eq!(json["chars"], 0);
         assert_eq!(json["status"], "pending");
         assert_eq!(json["error"], Value::Null);
+        assert_eq!(json["notes"], serde_json::json!([]));
+        assert_eq!(json["title"], "paper.pdf");
+    }
+
+    #[test]
+    fn what_the_agent_records_survives_status_changes() {
+        let (_dir, vault) = vault();
+        let (capture, _) = add(
+            &vault,
+            NewCapture {
+                text: Some("Body text".into()),
+                ..Default::default()
+            },
+            t0(),
+        )
+        .unwrap();
+        // No window title: the title is empty, not a placeholder.
+        assert_eq!(capture.title, "");
+        assert_eq!(capture.url, None);
+        assert!(capture.notes.is_empty());
+
+        // The agent fills in the title, the URL and the notes it wrote.
+        let path = md_path(&vault, &capture.id);
+        let raw = fs::read_to_string(&path).unwrap();
+        let edited = raw
+            .replace("\ntitle: \"\"\n", "\ntitle: \"Hugo Chávez — Wikipedia\"\n")
+            .replace(
+                "\nurl:\n",
+                "\nurl: https://en.wikipedia.org/wiki/Hugo_Ch%C3%A1vez\n",
+            )
+            .replace("status: pending", "status: processed")
+            .replace(
+                "\nerror:\n",
+                "\nerror:\nnotes:\n  - concepts/hugo-chavez\n  - concepts/Chavismo.md\n  - \"[[Missing]]\"\n",
+            );
+        assert_ne!(edited, raw);
+        fs::write(&path, edited).unwrap();
+        let read = get(&vault, &capture.id).unwrap();
+        assert_eq!(read.title, "Hugo Chávez — Wikipedia");
+        assert_eq!(
+            read.url.as_deref(),
+            Some("https://en.wikipedia.org/wiki/Hugo_Ch%C3%A1vez")
+        );
+        assert_eq!(read.status, CaptureStatus::Processed);
+        assert_eq!(
+            read.notes,
+            [
+                "concepts/hugo-chavez",
+                "concepts/Chavismo.md",
+                "[[Missing]]"
+            ]
+        );
+
+        // The core rewriting the status keeps all of it.
+        let retried = set_status(&vault, &capture.id, CaptureStatus::Pending, None).unwrap();
+        assert_eq!(retried.title, read.title);
+        assert_eq!(retried.url, read.url);
+        assert_eq!(retried.notes, read.notes);
+        assert_eq!(retried.chars, "Body text".chars().count());
+        let failed = set_status(&vault, &capture.id, CaptureStatus::Failed, Some("x")).unwrap();
+        assert_eq!(failed.notes, read.notes);
+
+        // Only notes that exist are reported, under their canonical ids.
+        fs::write(
+            vault.concepts_dir().join("hugo-chavez.md"),
+            "# Hugo Chávez\n",
+        )
+        .unwrap();
+        fs::write(vault.concepts_dir().join("chavismo.md"), "# Chavismo\n").unwrap();
+        let mut captures = vec![failed];
+        resolve_notes(&mut captures, &VaultIndex::scan(&vault).unwrap());
+        assert_eq!(
+            captures[0].notes,
+            ["concepts/hugo-chavez", "concepts/chavismo"]
+        );
     }
 
     #[test]

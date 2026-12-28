@@ -13,12 +13,15 @@ pub const INBOX_DIR: &str = "inbox";
 pub const SOURCES_DIR: &str = "sources";
 pub const CONCEPTS_DIR: &str = "concepts";
 pub const STATE_DIR: &str = ".postgrad";
+/// Where removed notes go. A dot-directory, so the notes in it are not part
+/// of the graph.
+pub const TRASH_DIR: &str = ".trash";
 /// The agent instruction files; both get the same content.
 pub const CONVENTION_FILES: [&str; 2] = ["CLAUDE.md", "AGENTS.md"];
 
 /// Bump when `templates/conventions.md` changes, so unedited copies in
 /// existing vaults are upgraded.
-pub const CONVENTIONS_VERSION: u32 = 1;
+pub const CONVENTIONS_VERSION: u32 = 3;
 const CONVENTIONS_BODY: &str = include_str!("templates/conventions.md");
 const MARKER_PREFIX: &str = "<!-- postgrad-conventions v";
 
@@ -35,12 +38,8 @@ impl Vault {
     /// Creates the directory structure and installs the agent instruction
     /// files. Safe to call on every start.
     pub fn init(&self) -> Result<()> {
-        for dir in [
-            self.inbox_dir(),
-            self.sources_dir(),
-            self.concepts_dir(),
-            self.runs_dir(),
-        ] {
+        // `sources/` belongs to older vaults and is no longer created.
+        for dir in [self.inbox_dir(), self.concepts_dir(), self.runs_dir()] {
             fs::create_dir_all(dir)?;
         }
         for name in CONVENTION_FILES {
@@ -65,6 +64,10 @@ impl Vault {
         self.root.join(CONCEPTS_DIR)
     }
 
+    pub fn trash_dir(&self) -> PathBuf {
+        self.root.join(TRASH_DIR)
+    }
+
     pub fn state_dir(&self) -> PathBuf {
         self.root.join(STATE_DIR)
     }
@@ -75,6 +78,12 @@ impl Vault {
 
     pub fn settings_path(&self) -> PathBuf {
         self.state_dir().join("settings.json")
+    }
+
+    /// One line per file the app renamed, relinked or moved to the trash to
+    /// keep the vault's file names and links in line with the conventions.
+    pub fn migration_log_path(&self) -> PathBuf {
+        self.state_dir().join("migration.log")
     }
 
     pub fn db_path(&self) -> PathBuf {
@@ -221,30 +230,54 @@ pub fn atomic_write(path: &Path, contents: &[u8]) -> Result<()> {
     Ok(result?)
 }
 
-/// Lowercase, hyphen-separated file-name slug. Keeps Unicode letters and
-/// digits, drops everything else.
-pub fn slugify(text: &str) -> String {
-    let mut slug = String::new();
-    let mut pending_dash = false;
-    for c in text.chars() {
-        if c.is_alphanumeric() {
-            if pending_dash && !slug.is_empty() {
-                slug.push('-');
+/// Characters a note's file name never contains: those a file system or
+/// Obsidian's link syntax cannot take.
+pub const FILE_NAME_FORBIDDEN: [char; 13] = [
+    '/', '\\', ':', '*', '?', '"', '<', '>', '|', '#', '^', '[', ']',
+];
+/// Longest file name (without `.md`) a title is turned into, in characters.
+pub const MAX_FILE_NAME_CHARS: usize = 120;
+/// And in UTF-8 bytes: file systems allow 255 for the whole name.
+const MAX_FILE_NAME_BYTES: usize = 200;
+
+/// The file name (without `.md`) of the note with the given title: the
+/// title itself, made safe. This is the one rule shared by the app and the
+/// agent (it is spelled out in `templates/conventions.md`):
+///
+/// 1. Unicode-normalise to NFC (diacritics, emoji and case are kept).
+/// 2. Replace each of `/ \ : * ? " < > | # ^ [ ]` and every control
+///    character by a space.
+/// 3. Collapse runs of whitespace into one space.
+/// 4. Remove dots and spaces from the start and from the end.
+/// 5. Cut to [`MAX_FILE_NAME_CHARS`] characters (and 200 bytes), then
+///    apply step 4 again.
+///
+/// `None` when nothing is left, in which case a note keeps the name it has.
+pub fn note_file_name(title: &str) -> Option<String> {
+    use unicode_normalization::UnicodeNormalization;
+
+    let replaced: String = title
+        .nfc()
+        .map(|c| {
+            if c.is_control() || FILE_NAME_FORBIDDEN.contains(&c) {
+                ' '
+            } else {
+                c
             }
-            pending_dash = false;
-            slug.extend(c.to_lowercase());
-        } else if c != '\'' && c != '\u{2019}' {
-            pending_dash = true;
-        }
-        if slug.len() >= 80 {
+        })
+        .collect();
+    let collapsed = replaced.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trim = |text: &str| text.trim_matches(['.', ' ']).to_string();
+    let name = trim(&collapsed);
+    let mut cut = String::new();
+    for c in name.chars().take(MAX_FILE_NAME_CHARS) {
+        if cut.len() + c.len_utf8() > MAX_FILE_NAME_BYTES {
             break;
         }
+        cut.push(c);
     }
-    if slug.is_empty() {
-        "untitled".to_string()
-    } else {
-        slug
-    }
+    let name = trim(&cut);
+    (!name.is_empty()).then_some(name)
 }
 
 pub fn home_dir() -> Option<PathBuf> {
@@ -280,13 +313,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let vault = Vault::new(dir.path().join("v"));
         vault.init().unwrap();
-        for sub in ["inbox", "sources", "concepts", ".postgrad/runs"] {
+        for sub in ["inbox", "concepts", ".postgrad/runs"] {
             assert!(vault.root().join(sub).is_dir(), "{sub}");
         }
+        assert!(!vault.root().join("sources").exists());
         let claude = fs::read_to_string(vault.root().join("CLAUDE.md")).unwrap();
         let agents = fs::read_to_string(vault.root().join("AGENTS.md")).unwrap();
         assert_eq!(claude, agents);
-        assert!(claude.starts_with("<!-- postgrad-conventions v1 "));
+        assert!(claude.starts_with("<!-- postgrad-conventions v3 "));
         assert!(claude.contains("## Flashcards"));
         // Idempotent.
         vault.init().unwrap();
@@ -337,18 +371,57 @@ mod tests {
     }
 
     #[test]
-    fn slugify_cases() {
-        assert_eq!(slugify("Shannon Entropy"), "shannon-entropy");
+    fn file_names_are_titles_made_safe() {
+        let name = |title: &str| note_file_name(title);
         assert_eq!(
-            slugify("  Bayes' theorem (statistics)!  "),
-            "bayes-theorem-statistics"
+            name("Bolivarian Revolution").unwrap(),
+            "Bolivarian Revolution"
         );
-        assert_eq!(slugify("C++ / Rust: a comparison"), "c-rust-a-comparison");
-        assert_eq!(slugify("Schrödinger équation"), "schrödinger-équation");
-        assert_eq!(slugify("???"), "untitled");
-        assert_eq!(slugify(""), "untitled");
-        assert!(slugify(&"long word ".repeat(40)).len() <= 84);
-        assert!(!slugify(&"ab ".repeat(60)).ends_with('-'));
+        assert_eq!(name("Hugo Chávez").unwrap(), "Hugo Chávez");
+        // Decomposed input comes out composed (NFC).
+        assert_eq!(name("Hugo Cha\u{301}vez").unwrap(), "Hugo Ch\u{e1}vez");
+        assert_eq!(
+            name("  Bayes' theorem (statistics)!  ").unwrap(),
+            "Bayes' theorem (statistics)!"
+        );
+        assert_eq!(
+            name("C++ / Rust: a comparison").unwrap(),
+            "C++ Rust a comparison"
+        );
+        assert_eq!(name("AC/DC").unwrap(), "AC DC");
+        assert_eq!(
+            name("What is a #tag? [draft] ^1").unwrap(),
+            "What is a tag draft 1"
+        );
+        assert_eq!(name("a\\b:c*d?e\"f<g>h|i").unwrap(), "a b c d e f g h i");
+        assert_eq!(name("..hidden. ").unwrap(), "hidden");
+        assert_eq!(name("Node.js").unwrap(), "Node.js");
+        assert_eq!(
+            name("tab\tand\nnewline\u{a0}nbsp").unwrap(),
+            "tab and newline nbsp"
+        );
+        assert_eq!(
+            name("Rockets 🚀 and 日本語").unwrap(),
+            "Rockets 🚀 and 日本語"
+        );
+        for empty in ["", "   ", "???", "...", "/ : #", "[[]]"] {
+            assert_eq!(name(empty), None, "{empty:?}");
+        }
+        // Long titles are cut, by characters and by bytes, cleanly.
+        let long = name(&"long word ".repeat(40)).unwrap();
+        assert_eq!(long.chars().count(), 119);
+        assert!(long.ends_with("word"));
+        let emoji = name(&"🚀".repeat(300)).unwrap();
+        assert_eq!(emoji.len(), 200);
+        // The rule is stable: a name is its own name.
+        for title in [
+            "C++ / Rust: a comparison",
+            "..hidden. ",
+            "Hugo Cha\u{301}vez",
+        ] {
+            let once = name(title).unwrap();
+            assert_eq!(name(&once).unwrap(), once);
+        }
     }
 
     #[test]

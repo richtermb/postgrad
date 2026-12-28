@@ -63,6 +63,8 @@ function assert(cond, msg) {
 
 let server = null;
 let browser = null;
+/** The page most recently opened: photographed when the run fails, to show where it stopped. */
+let lastPage = null;
 
 /** Close the browser and stop the dev server, but only if this script started it. */
 async function cleanup() {
@@ -92,6 +94,7 @@ async function run() {
     });
     page.on("pageerror", (e) => problems.push(`[${theme}] pageerror: ${e.message}`));
     page.on("requestfailed", (r) => problems.push(`[${theme}] request failed: ${r.url()} ${r.failure()?.errorText}`));
+    lastPage = page;
     return page;
   }
 
@@ -186,8 +189,9 @@ async function run() {
     await page.locator("[data-testid=tag-filter]").selectOption("rome");
     await page.locator("[data-testid=graph-fit]").click();
     await page.waitForTimeout(1200);
+    await page.mouse.move(30, 700); // off the canvas: hovering a node replaces the summary
     const romeSummary = await page.locator("[data-testid=graph-summary]").innerText();
-    assert(/^2\d notes/.test(romeSummary), `tag filter narrows the graph (${romeSummary})`);
+    assert(/^(1|2)\d notes/.test(romeSummary), `tag filter narrows the graph (${romeSummary})`);
     await shot(page, `07-graph-filter-tag-${theme}`);
     await page.locator('button[aria-label="Clear filters"]').click();
 
@@ -231,7 +235,20 @@ async function run() {
     // ── Inbox ────────────────────────────────────────────────────────────────────────
     await page.locator("[data-nav=inbox]").click();
     await page.waitForSelector("[data-testid=inbox-screen]");
-    assert((await page.locator('[data-capture][data-status="pending"]').count()) === 2, "two pending captures");
+    assert((await page.locator('[data-capture][data-status="pending"]').count()) === 3, "three pending captures");
+    // titles: the agent's where there is one, a muted placeholder where there is none yet
+    const untitled = page.locator('[data-capture][data-untitled="true"]');
+    assert((await untitled.count()) === 1, "one capture has no title yet");
+    assert((await untitled.locator("[data-testid=capture-title]").innerText()) === "Waiting to be titled…", "a pending capture without a title says it is waiting for one");
+    const untitledMeta = (await untitled.locator("[data-testid=capture-meta]").innerText()).replace(/\s+/g, " ").trim();
+    assert(/^\d+m ago$/.test(untitledMeta), `no dangling separator when app and URL are missing (“${untitledMeta}”)`);
+    for (const meta of await page.locator("[data-testid=capture-meta]").allInnerTexts()) assert(!/^\s*·|·\s*$|·\s*·/.test(meta.replace(/\s+/g, " ")), `meta line has no stray separator (“${meta}”)`);
+    assert((await page.locator("[data-testid=inbox-screen]").innerText()).includes("Untitled capture") === false, "nothing is labelled “Untitled capture” while a title is still coming");
+    // processed captures list the notes they produced
+    const processedRows = page.locator('[data-capture][data-status="processed"]');
+    assert((await processedRows.count()) === 5 && (await processedRows.locator("[data-testid=capture-notes]").count()) === 5, "every processed capture shows its notes");
+    assert((await page.locator('[data-capture][data-status="pending"] [data-testid=capture-notes]').count()) === 0, "a pending capture has no notes yet");
+    assert((await page.locator('[data-capture-note="concepts/julius-caesar-wikipedia"]').innerText()) === "Julius Caesar (Wikipedia)", "note chips carry the note title");
     assert((await page.locator("[data-testid=capture-error]").count()) === 1, "failed capture shows its error");
     await page.waitForTimeout(300);
     await shot(page, `12-inbox-${theme}`);
@@ -243,6 +260,10 @@ async function run() {
     await page.waitForSelector('[data-testid=run-detail][data-status="succeeded"]', { timeout: 30000 });
     await page.locator("[data-testid=run-summary]").waitFor();
     assert((await page.locator('[data-capture][data-status="pending"]').count()) === 0, "pending captures were processed");
+    assert((await page.locator('[data-capture][data-untitled="true"]').count()) === 0, "the agent titled the untitled capture");
+    const titles = await page.locator("[data-testid=capture-title]").allInnerTexts();
+    assert(titles.includes("Citric acid cycle") && titles.includes("Kolmogorov complexity") && titles.includes("Tetrarchy"), `captures carry the agent's titles (${titles.slice(0, 3).join(" | ")})`);
+    assert((await page.locator('[data-capture-note="concepts/kolmogorov-complexity"]').count()) === 1, "a freshly processed capture lists its notes");
     assert((await page.locator('[data-testid=toast][data-tone="ok"]').count()) >= 1, "toast when the run finishes");
     assert((await page.locator("[data-testid=run-log]").innerText()).includes("Done"), "log streamed to the end");
     await shot(page, `14-inbox-finished-${theme}`);
@@ -250,10 +271,18 @@ async function run() {
     await page.locator('[data-action="retry"]').click();
     await page.waitForFunction(() => document.querySelectorAll('[data-capture][data-status="failed"]').length === 0);
     await page.locator("[data-testid=capture-now]").click();
-    await page.waitForFunction(() => document.querySelectorAll("[data-capture]").length === 8);
+    await page.waitForFunction(() => document.querySelectorAll("[data-capture]").length === 10);
+    assert(!(await page.locator("[data-testid=toast]").allInnerTexts()).some((t) => t.includes("Untitled capture")), "the capture toast names the capture");
     await page.locator("[data-capture]").first().hover();
     await page.locator("[data-capture]").first().locator('[data-action="delete"]').click();
-    await page.waitForFunction(() => document.querySelectorAll("[data-capture]").length === 7);
+    await page.waitForFunction(() => document.querySelectorAll("[data-capture]").length === 9);
+    // a capture whose window title is unknown is announced by where it came from, never as "Untitled capture"
+    await page.evaluate(() => window.__postgradMock.emit("capture:created", { id: "cap_demo", capturedAt: new Date().toISOString(), title: "Untitled capture", app: "", url: null, documentPath: null, screenshotPath: null, chars: 0, status: "pending", error: null, notes: [] }));
+    await page.getByText("Screenshot saved").waitFor();
+    assert(!(await page.locator("[data-testid=toast]").allInnerTexts()).some((t) => t.includes("Untitled capture")), "no “Captured: Untitled capture” toast");
+    await page.locator('[data-capture="cap_demo"]').hover();
+    assert((await page.locator('[data-capture="cap_demo"] [data-testid=capture-title]').innerText()) === "Waiting to be titled…", "the literal “Untitled capture” is treated as no title");
+    await page.evaluate(() => window.__postgradMock.emit("capture:deleted", { id: "cap_demo" }));
     // an older run's stored log loads on demand
     await page.locator('[data-run][data-status="failed"]').click();
     await page.waitForFunction(() => (document.querySelector("[data-testid=run-log]")?.textContent ?? "").includes("rate_limit_error"));
@@ -263,7 +292,7 @@ async function run() {
     await page.locator("[data-nav=graph]").click();
     await waitGraph(page, 1500);
     const grown = await page.locator("[data-testid=graph-summary]").innerText();
-    assert(Number(grown.split(" ")[0]) === Number(summary.split(" ")[0]) + 4, `graph grew after processing (${summary} → ${grown})`);
+    assert(Number(grown.split(" ")[0]) === Number(summary.split(" ")[0]) + 3, `graph grew after processing: one note per capture, no source notes (${summary} → ${grown})`);
     p = await nodePos(page, "concepts/kolmogorov-complexity");
     assert(p, "new note is a node in the graph");
     await page.mouse.click(p.x, p.y);
@@ -345,7 +374,7 @@ async function run() {
     await sc.waitForSelector('[data-testid=run-detail][data-status="succeeded"]', { timeout: 30000 });
     await sc.locator("[data-nav=graph]").click();
     await waitGraph(sc, 1200);
-    assert((await sc.locator("[data-testid=graph-summary]").innerText()).startsWith("2 notes"), "first capture produced the first notes");
+    assert((await sc.locator("[data-testid=graph-summary]").innerText()).startsWith("1 note "), "first capture produced the first note");
 
     await open(sc, "#/inbox", "?mock=no-agent");
     await sc.waitForSelector("[data-testid=no-agent]");
@@ -649,6 +678,306 @@ async function run() {
     await shot(sc, `52-permission-settings-grant-${theme}`);
     await sc.context().close();
 
+    // ── Graph chat ───────────────────────────────────────────────────────────────────
+    const JC = "concepts/julius-caesar";
+    const JCW = "concepts/julius-caesar-wikipedia";
+    const chatReplies = (pg) => pg.locator("[data-testid=graph-chat] [data-role=tutor][data-message]");
+    const lastReply = (pg) => chatReplies(pg).last().innerText();
+    const noteCount = async (pg) => Number((await pg.locator("[data-testid=graph-summary]").innerText()).split(" ")[0]);
+    const waitChatReply = async (pg, before) => {
+      await pg.waitForFunction((n) => document.querySelectorAll("[data-testid=graph-chat] [data-role=tutor][data-message]").length > n, before, { timeout: 30000 });
+      await pg.waitForSelector('[data-testid=graph-chat][data-status="idle"]');
+    };
+    const ask = async (pg, text) => {
+      const before = await chatReplies(pg).count();
+      await pg.locator("[data-testid=chat-input]").fill(text);
+      await pg.keyboard.press("Enter");
+      await waitChatReply(pg, before);
+    };
+    /** Click a node, moving the view first if the node is under a toolbar or off the canvas. */
+    const clickNode = async (pg, id, modifiers = []) => {
+      const area = await pg.locator("[data-testid=graph-area]").boundingBox();
+      let at = await nodePos(pg, id);
+      assert(at, `node ${id} has a position`);
+      const inside = (q) => q.x > area.x + 30 && q.x < area.x + area.width - 30 && q.y > area.y + 110 && q.y < area.y + area.height - 60;
+      if (!inside(at)) {
+        await pg.locator("[data-testid=graph-fit]").click();
+        await pg.waitForTimeout(700);
+        at = await nodePos(pg, id);
+      }
+      assert(inside(at), `node ${id} is clickable (${JSON.stringify(at)})`);
+      // The canvas works out what is under the pointer a frame after it moves.
+      await pg.mouse.move(at.x, at.y);
+      await pg.waitForTimeout(150);
+      for (const m of modifiers) await pg.keyboard.down(m);
+      await pg.mouse.click(at.x, at.y);
+      for (const m of modifiers) await pg.keyboard.up(m);
+    };
+    const waitSelected = (pg, n) => pg.waitForFunction((want) => (document.querySelector("[data-testid=selection-bar]")?.textContent ?? "").includes(want), `${n} note${n === 1 ? "" : "s"} selected`, { timeout: 5000 });
+
+    const gc = await newPage(theme);
+    await open(gc, "#/graph");
+    await waitGraph(gc);
+    assert((await gc.locator('[data-filter="sources"]').count()) === 0 && (await gc.locator('[data-filter="concepts"]').count()) === 1, "no Sources filter in a vault without source notes");
+    const notesAtStart = await noteCount(gc);
+    assert((await gc.locator("[data-testid=graph-chat]").count()) === 0, "the chat is closed to begin with");
+    // open with the toolbar button; the keyboard shortcut toggles it
+    await gc.locator("[data-testid=graph-chat-toggle]").click();
+    await gc.waitForSelector('[data-testid=graph-chat][data-overlay="false"]');
+    await gc.keyboard.press("Control+j");
+    await gc.waitForSelector("[data-testid=graph-chat]", { state: "detached" });
+    await gc.keyboard.press("Control+j");
+    await gc.waitForSelector("[data-testid=chat-empty]");
+    assert((await gc.locator("[data-testid=graph-chat-toggle]").getAttribute("aria-pressed")) === "true", "the toolbar button shows the chat is open");
+    assert((await gc.locator("[data-example]").count()) === 6, "the empty state offers example requests");
+    assert((await gc.locator("[data-testid=chat-context]").innerText()).includes("No notes in context"), "no context to begin with");
+    assert(await gc.locator("[data-testid=chat-send]").isDisabled(), "nothing to send yet");
+    assert((await gc.locator("[data-quick]").count()) === 0 && (await gc.locator("[data-testid=skill-map]").count()) === 0, "no tutor chips or skill map in the graph chat");
+    assert((await gc.evaluate(() => document.activeElement?.getAttribute("data-testid"))) === "chat-input", "the composer has the keyboard");
+    const areaBox = await gc.locator("[data-testid=graph-area]").boundingBox();
+    const chatPanel = await gc.locator("[data-testid=graph-chat]").boundingBox();
+    assert(chatPanel.x + chatPanel.width <= areaBox.x + 0.5 && areaBox.width > 600, "the chat is docked to the left of the graph, which stays visible");
+    await gc.waitForTimeout(700);
+    await shot(gc, `60-graph-chat-empty-${theme}`);
+    // an example fills the composer; it does not send
+    await gc.locator('[data-example="Find notes that overlap and suggest merges"]').click();
+    assert((await gc.locator("[data-testid=chat-input]").inputValue()) === "Find notes that overlap and suggest merges.", "an example request fills the composer");
+    assert((await chatReplies(gc).count()) === 0 && (await gc.locator('[data-testid=graph-chat] [data-role="user"]').count()) === 0, "…without sending it");
+    await gc.locator("[data-testid=chat-input]").fill("");
+
+    // multi-select with shift-click, then open a note: both are the context
+    await clickNode(gc, JCW, ["Shift"]);
+    await gc.waitForSelector("[data-testid=selection-bar]");
+    assert((await gc.locator("[data-testid=selection-bar]").innerText()).includes("1 note selected"), "shift-click selects a node");
+    assert((await gc.locator("[data-testid=note-panel]").count()) === 0, "shift-click does not open the note");
+    await clickNode(gc, "concepts/augustus", ["Shift"]);
+    await waitSelected(gc, 2);
+    await clickNode(gc, "concepts/sulla", ["Shift"]);
+    await waitSelected(gc, 3);
+    assert((await gc.locator("[data-context]").count()) === 3, "selected nodes are the chat's context");
+    await gc.mouse.move(areaBox.x + areaBox.width - 40, areaBox.y + areaBox.height / 2);
+    await gc.waitForTimeout(500);
+    await shot(gc, `61-graph-chat-multi-select-${theme}`);
+    await clickNode(gc, "concepts/sulla", ["Shift"]); // shift-click again takes it out
+    await waitSelected(gc, 2);
+    await gc.locator('[data-context="concepts/augustus"] button[aria-label^="Remove"]').click(); // …and so does the chip
+    await waitSelected(gc, 1);
+    assert((await gc.locator("[data-context]").count()) === 1, "nodes leave the selection by shift-click or by their chip");
+    await clickNode(gc, JC);
+    await waitTitle(gc, "Julius Caesar");
+    await gc.waitForTimeout(900);
+    const ctx = await gc.locator("[data-context]").evaluateAll((els) => els.map((e) => e.dataset.context));
+    assert(ctx.length === 2 && ctx[0] === JC && ctx[1] === JCW, `context is the open note, then the selected node (${ctx})`);
+    assert((await gc.locator("[data-testid=note-sources] li").count()) === 1, "the note shows where it came from");
+    const mergeExample = gc.locator("[data-example]").first();
+    assert((await mergeExample.innerText()) === "Merge “Julius Caesar” and “Julius Caesar (Wikipedia)”", "examples are written around the context");
+    await mergeExample.click();
+    assert((await gc.locator("[data-testid=chat-input]").inputValue()) === "Merge [[Julius Caesar]] and [[Julius Caesar (Wikipedia)]] into one note.", "the merge request is ready to send");
+    await shot(gc, `62-graph-chat-context-${theme}`);
+
+    // merge: activity lines while the agent works, then the reply; the graph loses a node in place
+    const before = await nodePos(gc, "concepts/augustus");
+    await gc.keyboard.press("Enter");
+    await gc.waitForFunction(() => document.querySelectorAll("[data-testid=chat-activity] li").length >= 3);
+    assert(await gc.locator("[data-testid=chat-input]").isDisabled(), "the composer waits while the agent works");
+    assert((await gc.locator("[data-testid=chat-stop]").count()) === 1, "Stop is offered while the agent works");
+    assert((await gc.locator("[data-testid=chat-activity]").innerText()).includes("concepts/julius-caesar"), "activity lines name the files being worked on");
+    assert((await noteCount(gc)) === notesAtStart, "the graph does not change until the turn is over");
+    assert((await gc.locator("[data-testid=chat-title]").innerText()).startsWith("Merge Julius Caesar"), "the chat is titled from the first message");
+    await shot(gc, `63-graph-chat-activity-${theme}`);
+    await waitChatReply(gc, 0);
+    assert((await gc.locator("[data-testid=chat-activity]").count()) === 0, "activity lines are discarded when the reply arrives");
+    assert((await lastReply(gc)).includes("Merged “Julius Caesar (Wikipedia)” into Julius Caesar"), "the agent reports the merge");
+    await gc.waitForFunction((n) => Number((document.querySelector("[data-testid=graph-summary]")?.textContent ?? "").split(" ")[0]) === n - 1, notesAtStart);
+    assert(!(await gc.evaluate((id) => window.__postgradGraph.nodeIds().includes(id), JCW)), "the duplicate node is gone from the graph");
+    assert((await gc.locator("[data-testid=selection-bar]").count()) === 0, "a merged-away node is no longer selected");
+    assert((await gc.locator("[data-context]").count()) === 1, "…or in the context");
+    await gc.waitForFunction(() => (document.querySelector("[data-testid=note-panel] article")?.textContent ?? "").includes("Merged from"));
+    assert((await noteTitle(gc)) === "Julius Caesar", "the note panel still shows the note that was kept");
+    assert((await gc.locator("[data-testid=note-sources] li").count()) === 2, "the merged note has the sources of both");
+    const after = await nodePos(gc, "concepts/augustus");
+    assert(Math.hypot(after.x - before.x, after.y - before.y) < 160, `the graph updates in place (a neighbour moved ${Math.round(Math.hypot(after.x - before.x, after.y - before.y))}px)`);
+    await gc.waitForTimeout(600);
+    await shot(gc, `64-graph-chat-merged-${theme}`);
+
+    // a wikilink in the reply opens that note and re-centres the graph
+    await gc.locator('[data-testid=graph-chat] [data-role=tutor] [data-wikilink="concepts/principate"]').click();
+    await waitTitle(gc, "Principate");
+    await gc.waitForTimeout(900);
+    const area2 = await gc.locator("[data-testid=graph-canvas]").boundingBox();
+    p = await nodePos(gc, "concepts/principate");
+    assert(Math.abs(p.x - (area2.x + area2.width / 2)) < 14 && Math.abs(p.y - (area2.y + area2.height / 2)) < 14, "the graph re-centred on the note linked from the reply");
+    assert((await gc.locator("[data-testid=note-panel] article").innerText()).includes("(Wikipedia)") === false, "links to the merged note were re-pointed");
+    await shot(gc, `65-graph-chat-wikilink-${theme}`);
+
+    // delete the open note through the chat: the panel says where it went instead of showing a dead note
+    await gc.keyboard.press("/");
+    await gc.keyboard.type("heat death");
+    await gc.waitForSelector('[data-hit="concepts/heat-death-of-the-universe"]');
+    await gc.keyboard.press("Enter");
+    await waitTitle(gc, "Heat death of the universe");
+    await ask(gc, "Delete this note");
+    assert((await lastReply(gc)).includes("Moved “Heat death of the universe” to .trash/"), "the agent reports the delete");
+    await gc.waitForSelector("[data-testid=note-gone]");
+    assert((await noteCount(gc)) === notesAtStart - 2, "the deleted note left the graph");
+    assert((await gc.locator("[data-context]").count()) === 0, "a deleted note is not offered as context");
+    await gc.waitForTimeout(400);
+    await shot(gc, `66-graph-chat-deleted-${theme}`);
+    await gc.locator("[data-testid=note-gone-close]").click();
+    await gc.waitForSelector("[data-testid=note-panel]", { state: "detached" });
+
+    // retitle and link
+    await ask(gc, "Retitle Virus to Viruses");
+    await gc.locator('[data-testid=graph-chat] [data-role=tutor] [data-wikilink="concepts/virus"]').last().click();
+    await waitTitle(gc, "Viruses");
+    await gc.keyboard.press("Escape");
+    await ask(gc, "Add links between Hannibal and Sulla");
+    assert(/Added 2 links/.test(await lastReply(gc)), "links are added through the chat");
+    await ask(gc, "what else can you do?");
+    assert((await lastReply(gc)).includes("I can reorganise the vault"), "anything else gets a helpful fallback");
+
+    // busy: a request is refused while the inbox is being processed; the text stays in the box
+    await gc.evaluate(() => window.__postgradMock.processInbox());
+    const agentRunning = () => gc.evaluate(async () => (await window.__postgradMock.listAgentRuns()).some((r) => r.status === "running"));
+    assert(await agentRunning(), "an inbox run is in progress");
+    const repliesBefore = await chatReplies(gc).count();
+    const usersBeforeBusy = await gc.locator('[data-testid=graph-chat] [data-role="user"]').count();
+    await gc.locator("[data-testid=chat-input]").fill("Find notes that overlap and suggest merges.");
+    await gc.keyboard.press("Enter");
+    await gc.waitForSelector("[data-testid=chat-send-error]");
+    assert((await gc.locator("[data-testid=chat-send-error]").innerText()).includes("busy processing your inbox"), "the busy error is shown in the chat");
+    assert((await gc.locator("[data-testid=chat-input]").inputValue()) === "Find notes that overlap and suggest merges.", "the typed request is kept");
+    assert((await gc.locator('[data-testid=graph-chat] [data-role="user"]').count()) === usersBeforeBusy && (await chatReplies(gc).count()) === repliesBefore, "nothing was added to the conversation");
+    assert((await gc.locator('[data-testid=toast][data-tone="error"]').count()) === 0, "no error toast on top of the inline error");
+    await gc.waitForTimeout(250);
+    await shot(gc, `67-graph-chat-busy-${theme}`);
+    await gc.evaluate(() => window.__postgradMock.cancelAgentRun());
+    for (let i = 0; i < 60 && (await agentRunning()); i++) await gc.waitForTimeout(250);
+    assert(!(await agentRunning()), "the inbox run was cancelled");
+    await gc.locator("[data-testid=chat-input]").focus();
+    await gc.keyboard.press("Enter");
+    await waitChatReply(gc, repliesBefore);
+    assert((await gc.locator("[data-testid=chat-send-error]").count()) === 0, "the error clears once the request goes through");
+    assert((await lastReply(gc)).includes("found no two that cover the same subject"), "after the merge there are no duplicates left");
+
+    // stop a request, then ask again
+    const nStop = await chatReplies(gc).count();
+    await gc.locator("[data-testid=chat-input]").fill("Split Entropy into one note per section");
+    await gc.keyboard.press("Enter");
+    await gc.waitForSelector("[data-testid=chat-thinking]");
+    await gc.locator("[data-testid=chat-stop]").click();
+    await gc.waitForSelector("[data-testid=chat-stopped]");
+    assert((await chatReplies(gc).count()) === nStop, "a stopped request leaves no reply");
+    await gc.locator("[data-testid=chat-resume]").click();
+    await waitChatReply(gc, nStop);
+    assert((await gc.locator('[data-testid=graph-chat] [data-role="user"]').filter({ hasText: "Split Entropy" }).count()) === 1, "asking again does not repeat the message");
+
+    // switch between chats, start a new one, delete one
+    await gc.locator("[data-testid=chat-menu]").click();
+    await gc.waitForSelector("[data-testid=chat-list]");
+    assert((await gc.locator("[data-testid=chat-list] [data-chat]:not([data-chat=new])").count()) === 2, "this chat and an earlier one are listed");
+    await gc.waitForTimeout(250);
+    await shot(gc, `68-graph-chat-switch-${theme}`);
+    const thisChat = await gc.locator("[data-testid=graph-chat]").getAttribute("data-session-id");
+    await gc.locator("[data-testid=chat-list] [data-chat]:not([data-chat=new])").last().locator("button[role=menuitem]").click();
+    await gc.waitForFunction(() => document.querySelector("[data-testid=chat-title]")?.textContent === "Add links between ATP and Gibbs free energy");
+    await gc.waitForSelector("[data-testid=graph-chat] [data-role=tutor][data-message]");
+    assert((await chatReplies(gc).count()) === 1, "the earlier chat's conversation is shown");
+    const oldChat = await gc.locator("[data-testid=graph-chat]").getAttribute("data-session-id");
+    assert(oldChat && oldChat !== thisChat, "a different chat is open");
+    await gc.locator("[data-testid=chat-new]").click();
+    await gc.waitForSelector("[data-testid=chat-empty]");
+    assert((await gc.locator("[data-testid=chat-title]").innerText()) === "New chat", "New chat starts from the empty state");
+    await gc.locator("[data-testid=chat-menu]").click();
+    await gc.locator(`[data-chat-delete="${oldChat}"]`).click();
+    await gc.locator(`[data-chat-delete-confirm="${oldChat}"]`).click();
+    await gc.waitForFunction(() => document.querySelectorAll("[data-testid=chat-list] [data-chat]:not([data-chat=new])").length === 1);
+    await gc.locator(`[data-testid=chat-list] [data-chat="${thisChat}"] button[role=menuitem]`).click();
+    await gc.waitForFunction(() => document.querySelectorAll("[data-testid=graph-chat] [data-role=tutor][data-message]").length >= 5);
+
+    // the chat stays open, on the same conversation, across screens; the Tutor lists none of this
+    await gc.locator("[data-nav=tutor]").click();
+    await gc.waitForSelector("[data-testid=tutor-conversation] [data-role=tutor][data-message]");
+    assert((await gc.locator("[data-session]").count()) === 2, "the Tutor screen lists tutor sessions only, not graph chats");
+    assert(!(await gc.locator("[data-testid=session-list]").innerText()).includes("Merge Julius Caesar"), "no graph chat among the tutor sessions");
+    await gc.waitForTimeout(300);
+    await shot(gc, `69-tutor-list-without-chats-${theme}`);
+    await gc.locator("[data-nav=graph]").click();
+    await waitGraph(gc, 1200);
+    assert((await gc.locator("[data-testid=graph-chat]").getAttribute("data-session-id")) === thisChat, "the chat is still open on the same conversation");
+
+    // sources on a note → the capture in the Inbox → back to the note from its chip
+    await open(gc, "#/graph?note=concepts%2Fcrispr");
+    await waitGraph(gc, 2000);
+    await waitTitle(gc, "CRISPR");
+    const src = gc.locator("[data-testid=note-sources]");
+    await src.scrollIntoViewIfNeeded();
+    assert((await src.locator("li").count()) === 1 && (await src.innerText()).includes("The new frontier of genome engineering with CRISPR-Cas9"), "a note lists its sources");
+    assert((await src.locator("a").count()) === 0 && (await src.locator("[data-source-capture]").count()) === 1, "a document source has no URL but links to its capture");
+    await gc.waitForTimeout(300);
+    await shot(gc, `70-note-sources-document-${theme}`);
+    await gc.locator('[data-testid=note-links] [data-ref="concepts/dna"]').click();
+    await waitTitle(gc, "DNA");
+    const dnaSrc = gc.locator("[data-testid=note-sources]");
+    await dnaSrc.scrollIntoViewIfNeeded();
+    assert((await dnaSrc.locator("a").getAttribute("href")) === "https://en.wikipedia.org/wiki/Central_dogma_of_molecular_biology", "a web source links to its URL");
+    await gc.waitForTimeout(300);
+    await shot(gc, `71-note-sources-${theme}`);
+    await dnaSrc.locator("[data-source-capture]").click();
+    await gc.waitForSelector('[data-testid=inbox-screen] [data-capture][data-focused="true"]');
+    assert(gc.url().includes("#/inbox?capture="), "the route points at the capture");
+    assert((await gc.locator('[data-capture][data-focused="true"] [data-testid=capture-title]').innerText()) === "The central dogma of molecular biology", "the originating capture is marked in the Inbox");
+    await gc.waitForTimeout(300);
+    await shot(gc, `72-inbox-capture-from-source-${theme}`);
+    await gc.locator('[data-capture][data-focused="true"] [data-capture-note="concepts/ribosome"]').click();
+    await waitTitle(gc, "Ribosome");
+    assert(gc.url().includes("#/graph?note=concepts%2Fribosome"), "a capture's note chip opens the note in the graph");
+    await gc.context().close();
+
+    // an older vault still has "source" notes: the filter and legend entry come back
+    const lg = await newPage(theme);
+    await open(lg, "#/graph", "?mock=legacy");
+    await waitGraph(lg, 2200);
+    assert((await lg.locator('[data-filter="sources"]').innerText()).replace(/\s+/g, " ") === "Sources 9", "the Sources filter appears when the graph has source notes");
+    await lg.locator('[data-filter="sources"]').click();
+    await lg.waitForFunction(() => /\(of \d+\)/.test(document.querySelector("[data-testid=graph-summary]")?.textContent ?? ""));
+    await lg.locator('[data-filter="sources"]').click();
+    await lg.keyboard.press("/");
+    await lg.keyboard.type("Shannon, 1948");
+    await lg.waitForSelector('[data-hit="sources/shannon-1948"]');
+    await lg.keyboard.press("Enter");
+    await waitTitle(lg, "A Mathematical Theory of Communication (Shannon, 1948)");
+    assert((await lg.locator("[data-testid=note-sources]").count()) === 0, "a note without sources shows no Sources block");
+    await lg.waitForTimeout(900);
+    await shot(lg, `73-legacy-source-notes-${theme}`);
+    await lg.context().close();
+
+    // a failed chat turn, and Retry
+    const cf = await newPage(theme);
+    await open(cf, "#/graph", "?mock=tutor-fail");
+    await waitGraph(cf, 1500);
+    await cf.locator("[data-testid=graph-chat-toggle]").click();
+    await cf.locator("[data-testid=chat-input]").fill("Find notes that overlap and suggest merges.");
+    await cf.keyboard.press("Enter");
+    await cf.waitForSelector("[data-testid=chat-error]");
+    assert((await cf.locator("[data-testid=chat-error]").innerText()).includes("Nothing was changed in your vault"), "a failed turn shows the agent's error");
+    await cf.waitForTimeout(200);
+    await shot(cf, `77-graph-chat-failed-${theme}`);
+    await cf.locator("[data-testid=chat-retry]").click();
+    await waitChatReply(cf, 0);
+    assert((await cf.locator("[data-testid=chat-error]").count()) === 0 && (await cf.locator('[data-testid=graph-chat] [data-role="user"]').count()) === 1, "Retry gets the reply without repeating the request");
+    // "merge them" carries out what the reply proposed
+    await ask(cf, "merge them");
+    assert((await lastReply(cf)).includes("into Julius Caesar"), "a proposed merge is carried out on “merge them”");
+    // no agent: explained, nothing can be sent
+    await open(cf, "#/graph", "?mock=no-agent");
+    await waitGraph(cf, 1200);
+    await cf.locator("[data-testid=graph-chat-toggle]").click();
+    await cf.waitForSelector("[data-testid=chat-no-agent]");
+    assert(await cf.locator("[data-testid=chat-input]").isDisabled(), "cannot ask without an agent");
+    await shot(cf, `78-graph-chat-no-agent-${theme}`);
+    await cf.context().close();
+
     // ── Smallest supported window ────────────────────────────────────────────────────
     const sm = await newPage(theme, { width: 900, height: 600 });
     await open(sm, "#/graph?note=concepts%2Froman-republic");
@@ -676,13 +1005,13 @@ async function run() {
     await sm.waitForSelector("[data-testid=skill-map-drawer] [data-skill]");
     await sm.waitForTimeout(250);
     await shot(sm, `54-small-tutor-skill-map-${theme}`);
-    const noOverflow = async (what) => {
-      const overflow = await sm.evaluate(() => {
+    const noOverflow = async (what, within = "[data-testid=tutor-screen]") => {
+      const overflow = await sm.evaluate((sel) => {
         const page = document.documentElement.scrollWidth > window.innerWidth || document.documentElement.scrollHeight > window.innerHeight;
-        // nothing inside the Tutor screen may be wider than its column either
-        const inner = [...document.querySelectorAll("[data-testid=tutor-screen] *")].filter((el) => el.getBoundingClientRect().right > window.innerWidth + 0.5).length;
+        // nothing inside the screen may be wider than its column either
+        const inner = [...document.querySelectorAll(`${sel} *`)].filter((el) => el.getBoundingClientRect().right > window.innerWidth + 0.5).length;
         return page || inner > 0;
-      });
+      }, within);
       assert(!overflow, `no overflow at 900×600 on ${what}`);
     };
     await noOverflow("tutor with the skill map open");
@@ -696,6 +1025,30 @@ async function run() {
       await sm.waitForTimeout(150);
       await noOverflow(s);
     }
+    // graph chat in the smallest window: a drawer over the graph, the note panel still beside it
+    await open(sm, "#/graph?note=concepts%2Fjulius-caesar");
+    await waitGraph(sm, 2000);
+    await waitTitle(sm, "Julius Caesar");
+    await sm.locator("[data-testid=graph-chat-toggle]").click();
+    await sm.waitForSelector('[data-testid=graph-chat][data-overlay="true"]');
+    assert((await sm.locator('[data-testid=chat-context] [data-context="concepts/julius-caesar"]').count()) === 1, "the open note is the chat's context in a small window too");
+    await sm.waitForTimeout(300);
+    await shot(sm, `74-small-graph-chat-${theme}`);
+    await noOverflow("the graph with the chat and a note open", "[data-testid=graph-screen]");
+    const chatBox = await sm.locator("[data-testid=graph-chat]").boundingBox();
+    const noteBox = await sm.locator("[data-testid=note-panel]").boundingBox();
+    assert(chatBox.x + chatBox.width <= noteBox.x + 0.5 && noteBox.x + noteBox.width <= 900.5, "chat drawer and note panel do not overlap or overflow");
+    await sm.locator("[data-testid=chat-input]").fill("Find notes that overlap and suggest merges.");
+    await sm.keyboard.press("Enter");
+    await sm.waitForSelector("[data-testid=graph-chat] [data-role=tutor][data-message]", { timeout: 30000 });
+    await sm.waitForSelector('[data-testid=graph-chat][data-status="idle"]');
+    await sm.waitForTimeout(250);
+    await shot(sm, `75-small-graph-chat-reply-${theme}`);
+    await noOverflow("the graph chat with a reply", "[data-testid=graph-screen]");
+    await sm.locator('button[aria-label="Close note (Esc)"]').click();
+    await sm.waitForTimeout(250);
+    await shot(sm, `76-small-graph-chat-no-note-${theme}`);
+    await noOverflow("the graph chat without a note", "[data-testid=graph-screen]");
     await sm.context().close();
   }
 
@@ -712,6 +1065,7 @@ async function run() {
 
 run().catch(async (e) => {
   console.error(`\nFAILED: ${e.stack || e}`);
+  if (lastPage) await lastPage.screenshot({ path: path.join(OUT, "_failure.png") }).then(() => console.error("see screenshots/_failure.png"), () => undefined);
   await cleanup();
   process.exit(1);
 });

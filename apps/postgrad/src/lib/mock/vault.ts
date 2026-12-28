@@ -1,8 +1,10 @@
-import type { NoteKind } from "../types";
+import type { NoteKind, NoteSource } from "../types";
 
 /**
  * Sample vault for the mock backend: three rabbit holes (thermodynamics / information theory,
- * the Roman Republic and Empire, molecular biology) with real cross-links between them.
+ * the Roman Republic and Empire, molecular biology) with real cross-links between them, and one
+ * intentional near-duplicate pair ("Julius Caesar" / "Julius Caesar (Wikipedia)") for the graph
+ * chat to merge.
  * Links are not listed by hand — they are derived from the [[wikilinks]] in each body, exactly
  * as the real backend derives them from the Markdown files.
  */
@@ -13,6 +15,8 @@ export type SeedNote = {
   kind: NoteKind;
   tags: string[];
   frontmatter?: Record<string, unknown>;
+  /** Provenance. The capture id is filled in by the backend, which owns the captures. */
+  sources?: NoteSource[];
   body: string;
   cards: [question: string, answer: string][];
 };
@@ -395,65 +399,6 @@ Arthur Eddington coined the phrase in 1927. Other arrows — the psychological o
       ["Who coined the phrase “arrow of time”?", "Arthur Eddington, in 1927."],
     ],
   ),
-  source(
-    "entropy-wikipedia",
-    "Entropy — Wikipedia",
-    PHYS,
-    { url: "https://en.wikipedia.org/wiki/Entropy", app: "Safari", captured: "2026-12-09" },
-    `
-Captured while reading the Wikipedia article on entropy.
-
-**What the page covers.** The history from Clausius to Boltzmann, the thermodynamic and statistical definitions, entropy in open systems, and applications from chemistry to cosmology.
-
-**Notes written from this capture**
-
-- [[Entropy]]
-- [[Second law of thermodynamics]]
-- [[Boltzmann's entropy formula]]
-- [[Microstates and macrostates]]
-- [[Carnot cycle]]
-- [[Gibbs free energy]]
-- [[Arrow of time]]
-`,
-  ),
-  source(
-    "shannon-1948",
-    "A Mathematical Theory of Communication (Shannon, 1948)",
-    INFO,
-    { document: "~/Downloads/shannon1948.pdf", app: "Preview", captured: "2026-12-11" },
-    `
-Captured from the PDF of Shannon's 1948 paper in the *Bell System Technical Journal*.
-
-**What the paper does.** Defines the bit, models a communication system as source → encoder → channel → decoder, and proves the source coding and noisy-channel coding theorems.
-
-**Notes written from this capture**
-
-- [[Information theory]]
-- [[Shannon entropy]]
-- [[Channel capacity]]
-- [[Data compression]]
-- [[Mutual information]]
-- [[Kullback–Leibler divergence]]
-`,
-  ),
-  source(
-    "maxwells-demon-wikipedia",
-    "Maxwell's demon — Wikipedia",
-    [...PHYS, ...INFO],
-    { url: "https://en.wikipedia.org/wiki/Maxwell%27s_demon", app: "Safari", captured: "2026-12-12" },
-    `
-Captured while reading about Maxwell's demon.
-
-**What the page covers.** The original thought experiment, Szilard's engine, Landauer's and Bennett's arguments, and recent experimental realisations.
-
-**Notes written from this capture**
-
-- [[Maxwell's demon]]
-- [[Landauer's principle]]
-- [[Statistical mechanics]]
-- [[Heat death of the universe]]
-`,
-  ),
 
   // ─────────────────────────────────────── Rome ───────────────────────────────────────
   concept(
@@ -644,6 +589,25 @@ The conspirators killed the man and had no plan for the system. His will adopted
       ["What title did Caesar take shortly before his death?", "Dictator perpetuo — dictator in perpetuity."],
     ],
   ),
+  // A near-duplicate, as an agent produces when it files a second capture of the same subject
+  // under the page's name instead of updating the note it already has.
+  concept(
+    "julius-caesar-wikipedia",
+    "Julius Caesar (Wikipedia)",
+    ROME,
+    `
+Gaius Julius Caesar (12 or 13 July 100 BC – 15 March 44 BC) was a Roman general and statesman. A member of the First Triumvirate, he led the Roman armies in the Gallic Wars before defeating his political rival Pompey in a civil war, and then governed the [[Roman Republic]] as dictator until his assassination.
+
+- His daughter Julia married Pompey; her death in 54 BC loosened the alliance.
+- He began the civil war by [[Crossing the Rubicon]] in 49 BC.
+- As dictator he enlarged the [[Roman Senate]] to about 900 members and reformed the calendar.
+- His adopted heir was Octavian, later [[Augustus]].
+`,
+    [
+      ["On what date was Julius Caesar assassinated?", "15 March 44 BC — the Ides of March."],
+      ["Whose marriage tied Caesar to Pompey until 54 BC?", "His daughter Julia, who was married to Pompey and died in 54 BC."],
+    ],
+  ),
   concept(
     "crossing-the-rubicon",
     "Crossing the Rubicon",
@@ -688,6 +652,8 @@ The form of imperial government founded by [[Augustus]] in 27 BC and lasting unt
 The fiction mattered. The [[Roman Senate]] still met, consuls were still elected, and a good emperor was one who played along. The weakness was succession: with no formal rule, power passed by adoption, by dynasty, or by whichever army moved first.
 
 It was replaced by the openly autocratic **Dominate** under [[Diocletian]].
+
+The precedent was the perpetual dictatorship of [[Julius Caesar (Wikipedia)]], which Augustus was careful not to repeat in name.
 `,
     [
       ["What does “princeps” mean, and why did Augustus use it?", "“First citizen”. It let him rule while preserving the appearance of the Republic rather than claiming kingship."],
@@ -777,66 +743,6 @@ He also launched the last and most severe persecution of Christians, in 303. In 
       ["What was the Tetrarchy?", "Diocletian's system of four co-rulers — two senior Augusti and two junior Caesares — established by AD 293."],
       ["What was unusual about how Diocletian's reign ended?", "He abdicated voluntarily in AD 305 and retired to his palace at Split."],
     ],
-  ),
-  source(
-    "crisis-of-the-roman-republic-wikipedia",
-    "Crisis of the Roman Republic — Wikipedia",
-    ROME,
-    { url: "https://en.wikipedia.org/wiki/Crisis_of_the_Roman_Republic", app: "Arc", captured: "2026-12-14" },
-    `
-Captured while reading about the breakdown of the Republic between 133 and 27 BC.
-
-**What the page covers.** The Gracchi, Marius and Sulla, the triumvirates, Caesar's civil war and the rise of Octavian, with the historiographical debate over when the "crisis" really began.
-
-**Notes written from this capture**
-
-- [[Roman Republic]]
-- [[Roman Senate]]
-- [[Gracchi brothers]]
-- [[Marian reforms]]
-- [[Sulla]]
-- [[Julius Caesar]]
-- [[Crossing the Rubicon]]
-- [[Augustus]]
-`,
-  ),
-  source(
-    "second-punic-war-wikipedia",
-    "Second Punic War — Wikipedia",
-    ROME,
-    { url: "https://en.wikipedia.org/wiki/Second_Punic_War", app: "Arc", captured: "2026-12-15" },
-    `
-Captured from the article on the war of 218–201 BC.
-
-**What the page covers.** Causes, Hannibal's invasion, the Fabian strategy, the Spanish and African campaigns, and the peace terms.
-
-**Notes written from this capture**
-
-- [[Punic Wars]]
-- [[Hannibal]]
-- [[Battle of Cannae]]
-- [[Scipio Africanus]]
-`,
-  ),
-  source(
-    "late-empire-lecture-notes",
-    "HIST 210 — Lecture 14: From Principate to Dominate (PDF)",
-    ROME,
-    { document: "~/Documents/courses/hist210/lecture-14.pdf", app: "Preview", captured: "2026-12-18" },
-    `
-Captured from lecture slides on the imperial period.
-
-**What the slides cover.** The Augustan settlement, the second-century peak, plague and frontier pressure under Marcus Aurelius, the third-century collapse and Diocletian's reconstruction.
-
-**Notes written from this capture**
-
-- [[Principate]]
-- [[Pax Romana]]
-- [[Marcus Aurelius]]
-- [[Antonine Plague]]
-- [[Crisis of the Third Century]]
-- [[Diocletian]]
-`,
   ),
 
   // ───────────────────────────────────── Biology ─────────────────────────────────────
@@ -1151,6 +1057,133 @@ Whether viruses are "alive" is mostly a question about definitions.
       ["Why do RNA viruses evolve so quickly?", "Their polymerases lack proofreading, giving a very high mutation rate for selection to act on."],
     ],
   ),
+];
+
+/**
+ * Notes of kind "source", one per capture, as vaults had them before provenance moved onto the
+ * notes themselves. Only the `legacy` scenario puts them in the vault; the default sample
+ * vault follows the new design and carries the same information as each note's `sources`.
+ */
+export const legacySourceNotes: SeedNote[] = [
+  source(
+    "entropy-wikipedia",
+    "Entropy — Wikipedia",
+    PHYS,
+    { url: "https://en.wikipedia.org/wiki/Entropy", app: "Safari", captured: "2026-12-09" },
+    `
+Captured while reading the Wikipedia article on entropy.
+
+**What the page covers.** The history from Clausius to Boltzmann, the thermodynamic and statistical definitions, entropy in open systems, and applications from chemistry to cosmology.
+
+**Notes written from this capture**
+
+- [[Entropy]]
+- [[Second law of thermodynamics]]
+- [[Boltzmann's entropy formula]]
+- [[Microstates and macrostates]]
+- [[Carnot cycle]]
+- [[Gibbs free energy]]
+- [[Arrow of time]]
+`,
+  ),
+  source(
+    "shannon-1948",
+    "A Mathematical Theory of Communication (Shannon, 1948)",
+    INFO,
+    { document: "~/Downloads/shannon1948.pdf", app: "Preview", captured: "2026-12-11" },
+    `
+Captured from the PDF of Shannon's 1948 paper in the *Bell System Technical Journal*.
+
+**What the paper does.** Defines the bit, models a communication system as source → encoder → channel → decoder, and proves the source coding and noisy-channel coding theorems.
+
+**Notes written from this capture**
+
+- [[Information theory]]
+- [[Shannon entropy]]
+- [[Channel capacity]]
+- [[Data compression]]
+- [[Mutual information]]
+- [[Kullback–Leibler divergence]]
+`,
+  ),
+  source(
+    "maxwells-demon-wikipedia",
+    "Maxwell's demon — Wikipedia",
+    [...PHYS, ...INFO],
+    { url: "https://en.wikipedia.org/wiki/Maxwell%27s_demon", app: "Safari", captured: "2026-12-12" },
+    `
+Captured while reading about Maxwell's demon.
+
+**What the page covers.** The original thought experiment, Szilard's engine, Landauer's and Bennett's arguments, and recent experimental realisations.
+
+**Notes written from this capture**
+
+- [[Maxwell's demon]]
+- [[Landauer's principle]]
+- [[Statistical mechanics]]
+- [[Heat death of the universe]]
+`,
+  ),
+  source(
+    "crisis-of-the-roman-republic-wikipedia",
+    "Crisis of the Roman Republic — Wikipedia",
+    ROME,
+    { url: "https://en.wikipedia.org/wiki/Crisis_of_the_Roman_Republic", app: "Arc", captured: "2026-12-14" },
+    `
+Captured while reading about the breakdown of the Republic between 133 and 27 BC.
+
+**What the page covers.** The Gracchi, Marius and Sulla, the triumvirates, Caesar's civil war and the rise of Octavian, with the historiographical debate over when the "crisis" really began.
+
+**Notes written from this capture**
+
+- [[Roman Republic]]
+- [[Roman Senate]]
+- [[Gracchi brothers]]
+- [[Marian reforms]]
+- [[Sulla]]
+- [[Julius Caesar]]
+- [[Crossing the Rubicon]]
+- [[Augustus]]
+`,
+  ),
+  source(
+    "second-punic-war-wikipedia",
+    "Second Punic War — Wikipedia",
+    ROME,
+    { url: "https://en.wikipedia.org/wiki/Second_Punic_War", app: "Arc", captured: "2026-12-15" },
+    `
+Captured from the article on the war of 218–201 BC.
+
+**What the page covers.** Causes, Hannibal's invasion, the Fabian strategy, the Spanish and African campaigns, and the peace terms.
+
+**Notes written from this capture**
+
+- [[Punic Wars]]
+- [[Hannibal]]
+- [[Battle of Cannae]]
+- [[Scipio Africanus]]
+`,
+  ),
+  source(
+    "late-empire-lecture-notes",
+    "HIST 210 — Lecture 14: From Principate to Dominate (PDF)",
+    ROME,
+    { document: "~/Documents/courses/hist210/lecture-14.pdf", app: "Preview", captured: "2026-12-18" },
+    `
+Captured from lecture slides on the imperial period.
+
+**What the slides cover.** The Augustan settlement, the second-century peak, plague and frontier pressure under Marcus Aurelius, the third-century collapse and Diocletian's reconstruction.
+
+**Notes written from this capture**
+
+- [[Principate]]
+- [[Pax Romana]]
+- [[Marcus Aurelius]]
+- [[Antonine Plague]]
+- [[Crisis of the Third Century]]
+- [[Diocletian]]
+`,
+  ),
   source(
     "central-dogma-wikipedia",
     "Central dogma of molecular biology — Wikipedia",
@@ -1208,6 +1241,24 @@ Captured from a review article by Doudna and Charpentier (*Science*, 2014).
 - [[Protein folding]]
 `,
   ),
+];
+
+export type Provenance = { title: string; url: string | null; document: string | null; /** Ids of the notes written from it. */ notes: string[] };
+
+const wikilinkTargets = (body: string): string[] => [...body.matchAll(/\[\[([^\]|#]+)/g)].map((m) => (m[1] ?? "").trim());
+
+/** Where the sample notes came from: one entry per page or document that was captured. */
+export const seedProvenance: Provenance[] = [
+  ...legacySourceNotes.map((s): Provenance => {
+    const byTitle = new Map(seedNotes.map((n) => [n.title, n.id]));
+    return {
+      title: s.title.replace(/ \(PDF\)$/, ""),
+      url: typeof s.frontmatter?.url === "string" ? s.frontmatter.url : null,
+      document: typeof s.frontmatter?.document === "string" ? s.frontmatter.document : null,
+      notes: wikilinkTargets(s.body).flatMap((t) => byTitle.get(t) ?? []),
+    };
+  }),
+  { title: "Julius Caesar — Wikipedia", url: "https://en.wikipedia.org/wiki/Julius_Caesar", document: null, notes: ["concepts/julius-caesar-wikipedia"] },
 ];
 
 /**

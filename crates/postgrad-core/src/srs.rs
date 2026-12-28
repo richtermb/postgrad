@@ -10,6 +10,7 @@ use rs_fsrs::{Card as FsrsCard, Rating as FsrsRating, State as FsrsState, FSRS};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 
+use crate::cards::card_id;
 use crate::error::{Error, Result};
 use crate::notes::ParsedNote;
 
@@ -374,6 +375,46 @@ impl SrsStore {
         }
         tx.commit()?;
         Ok(report)
+    }
+
+    /// Follows a note to its new id: its cards (whose ids are derived from
+    /// the note's id) keep their schedule and their review log. Returns how
+    /// many cards moved.
+    pub fn rename_note(&mut self, old_id: &str, new_id: &str) -> Result<usize> {
+        if old_id == new_id {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        let cards: Vec<(String, String)> = {
+            let mut stmt = tx.prepare("SELECT id, question FROM cards WHERE note_id = ?1")?;
+            let rows = stmt.query_map(params![old_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let mut moved = 0;
+        for (id, question) in cards {
+            let new_card_id = card_id(new_id, &question);
+            let taken: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM cards WHERE id = ?1)",
+                params![new_card_id],
+                |row| row.get(0),
+            )?;
+            if taken {
+                // Already known under the new id; the next sync settles
+                // which of the two is in the notes.
+                continue;
+            }
+            tx.execute(
+                "UPDATE cards SET id = ?2, note_id = ?3 WHERE id = ?1",
+                params![id, new_card_id, new_id],
+            )?;
+            tx.execute(
+                "UPDATE reviews SET card_id = ?2 WHERE card_id = ?1",
+                params![id, new_card_id],
+            )?;
+            moved += 1;
+        }
+        tx.commit()?;
+        Ok(moved)
     }
 
     fn row(&self, card_id: &str) -> Result<CardRow> {

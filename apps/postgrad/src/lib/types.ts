@@ -30,6 +30,10 @@ export type CaptureStatus = "pending" | "processing" | "processed" | "failed";
 export type Capture = {
   id: string;
   capturedAt: string;
+  /**
+   * Written by the agent when it processes the capture. Before that it is the window title, or
+   * an empty string (or the literal "Untitled capture") when the window title was unknown.
+   */
   title: string;
   app: string;
   url: string | null;
@@ -38,6 +42,8 @@ export type Capture = {
   chars: number;
   status: CaptureStatus;
   error: string | null;
+  /** Ids of the vault notes the agent created or updated for this capture. */
+  notes: string[];
 };
 
 export type GraphNode = {
@@ -71,6 +77,9 @@ export type Card = {
 
 export type NoteRef = { id: string; title: string };
 
+/** Where a note's content came from: a page or document, and the capture that brought it in. */
+export type NoteSource = { title: string; url: string | null; /** A capture id. */ capture: string | null };
+
 export type Note = {
   id: string;
   title: string;
@@ -83,6 +92,8 @@ export type Note = {
   cards: Card[];
   /** 0–5: the highest level any tutor session recorded for this note; null if never tutored. */
   mastery: number | null;
+  /** Provenance. New vaults keep it here rather than in a separate note of kind "source". */
+  sources: NoteSource[];
 };
 
 export type ReviewStats = {
@@ -116,8 +127,15 @@ export type TutorSkill = { name: string; level: number; note: string | null; foc
 
 export type TutorStatus = "idle" | "thinking" | "failed";
 
+/**
+ * Chat sessions come in two kinds: a Socratic "tutor" session, and a "curator" session (the
+ * graph chat), in which the agent edits the vault on request. A missing kind means "tutor".
+ */
+export type TutorKind = "tutor" | "curator";
+
 export type TutorSession = {
   id: string;
+  kind: TutorKind;
   title: string;
   topic: string;
   noteIds: string[];
@@ -135,7 +153,8 @@ export type TutorSession = {
 
 export type TutorMessage = { id: string; role: "user" | "tutor"; /** Markdown */ text: string; createdAt: string };
 
-export type TutorStartArgs = { topic: string | null; noteIds: string[]; targetLevel: number | null };
+/** For `kind: "curator"`, `topic` may be null and `noteIds` empty. */
+export type TutorStartArgs = { kind: TutorKind; topic: string | null; noteIds: string[]; targetLevel: number | null };
 
 export type NoticeAction = "grantScreenRecording";
 
@@ -156,6 +175,8 @@ export type EventMap = {
   "tutor:delta": { sessionId: string; messageId: string; text: string };
   /** A final message (user or tutor). Supersedes any in-progress delta with the same message id. */
   "tutor:message": { sessionId: string; message: TutorMessage };
+  /** A transient progress line while the agent works ("Editing concepts/x.md"). Dropped when the reply arrives. */
+  "tutor:activity": { sessionId: string; line: string };
 };
 export type EventName = keyof EventMap;
 
@@ -184,11 +205,20 @@ export interface Backend {
   getReviewStats(): Promise<ReviewStats>;
   /** Newest first. */
   tutorListSessions(): Promise<TutorSession[]>;
-  /** Returns at once with status "thinking"; the tutor's first message arrives by events. */
+  /**
+   * A tutor session returns at once with status "thinking"; the tutor's first message arrives
+   * by events. A curator session is created "idle", titled "Graph chat", with no first message.
+   */
   tutorStart(args: TutorStartArgs): Promise<TutorSession>;
   tutorGetSession(id: string): Promise<{ session: TutorSession; messages: TutorMessage[] }>;
-  /** Resolves with the user's message; the reply arrives by events. Rejects while a turn is running. */
-  tutorSend(id: string, text: string): Promise<TutorMessage>;
+  /**
+   * Resolves with the user's message; the reply arrives by events. Rejects while a turn is
+   * running. `contextNoteIds` are the notes the user has open or selected: sent with every
+   * curator message, empty for tutor sessions. A curator turn can change the vault (the backend
+   * emits `vault:changed` after it) and is rejected while an ingest/reorganize run or another
+   * curator turn is active.
+   */
+  tutorSend(id: string, text: string, contextNoteIds: string[]): Promise<TutorMessage>;
   tutorCancel(id: string): Promise<void>;
   tutorDeleteSession(id: string): Promise<void>;
   /** Quit and reopen the app (macOS applies a Screen Recording grant only after a restart). */

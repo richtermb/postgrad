@@ -40,7 +40,9 @@ describe("mock backend", () => {
     const targets = tokenizeWikilinks(note.markdown).flatMap((t) => (t.type === "wikilink" ? [t.target] : []));
     const unresolved = targets.filter((t) => !resolveWikilink(t, note.links));
     expect(unresolved).toEqual(["Ergodic hypothesis"]);
-    expect(note.backlinks.map((b) => b.id)).toContain("sources/entropy-wikipedia");
+    // New vaults have no "source" notes: where a note came from is on the note itself.
+    expect(note.backlinks.some((b) => b.id.startsWith("sources/"))).toBe(false);
+    expect(note.sources).toEqual([{ title: "Entropy — Wikipedia", url: "https://en.wikipedia.org/wiki/Entropy", capture: null }]);
     const other = await api.getNote("concepts/landauers-principle");
     expect(other.links.map((l) => l.id)).toContain("concepts/entropy");
     expect(note.backlinks.map((b) => b.id)).toContain("concepts/landauers-principle");
@@ -96,7 +98,7 @@ describe("mock backend", () => {
     await vi.advanceTimersByTimeAsync(1);
     const run = await started;
     expect(run.status).toBe("running");
-    expect(run.captureIds).toHaveLength(2);
+    expect(run.captureIds).toHaveLength(3);
     const second = expect(api.processInbox()).rejects.toThrow(/already in progress/);
     await vi.advanceTimersByTimeAsync(1);
     await second;
@@ -106,15 +108,16 @@ describe("mock backend", () => {
     expect(runs.at(-1)?.summary).toMatch(/Kolmogorov complexity/);
     expect(lines.length).toBeGreaterThan(8);
     expect(await flush(api.getAgentLog(run.id))).toBe(lines.join("\n"));
-    expect(captureStates.filter((s) => s === "processing")).toHaveLength(2);
-    expect(captureStates.filter((s) => s === "processed")).toHaveLength(2);
+    expect(captureStates.filter((s) => s === "processing")).toHaveLength(3);
+    expect(captureStates.filter((s) => s === "processed")).toHaveLength(3);
     expect(vaultChanges).toBeGreaterThan(0);
 
     const g = await flush(api.getGraph());
-    expect(g.nodes.length).toBe(nodesBefore + 4); // 2 concepts + 2 sources
+    expect(g.nodes.length).toBe(nodesBefore + 3); // one note per capture, and no "source" notes
+    expect(g.nodes.some((n) => n.kind === "source")).toBe(false);
     const added = g.nodes.find((n) => n.id === "concepts/kolmogorov-complexity");
     expect(added?.degree).toBeGreaterThanOrEqual(3);
-    expect((await flush(api.getReviewStats())).totalCards).toBe(cardsBefore + 4);
+    expect((await flush(api.getReviewStats())).totalCards).toBe(cardsBefore + 6);
     expect((await flush(api.listCaptures())).filter((c) => c.status === "pending")).toHaveLength(0);
     const none = expect(api.processInbox()).rejects.toThrow(/nothing to process/i);
     await vi.runAllTimersAsync();
@@ -133,7 +136,7 @@ describe("mock backend", () => {
     await vi.runAllTimersAsync();
     await c;
     expect(statuses).toEqual(["running", "cancelled"]);
-    expect((await flush(api.listCaptures())).filter((x) => x.status === "pending")).toHaveLength(2);
+    expect((await flush(api.listCaptures())).filter((x) => x.status === "pending")).toHaveLength(3);
   });
 
   it("capture, retry and delete behave like the real inbox", async () => {

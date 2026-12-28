@@ -1,10 +1,10 @@
-import { ArrowLeft, ExternalLink, FileText, Lightbulb, MessagesSquare, StickyNote, X } from "lucide-react";
+import { ArrowLeft, ExternalLink, FileText, Globe, Inbox, Lightbulb, MessagesSquare, StickyNote, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../lib/api";
 import { dueLabel, hostOf, fileName, plural } from "../lib/format";
 import { errorMessage, useApp } from "../lib/store";
 import { levelLabel, masteryFraction } from "../lib/tutor";
-import type { Card, Note, NoteKind, NoteRef } from "../lib/types";
+import type { Card, Note, NoteKind, NoteRef, NoteSource } from "../lib/types";
 import { noteBody } from "../lib/wikilinks";
 import { Markdown } from "./Markdown";
 import { Button, IconButton, Pill, SectionLabel, Spinner, cx } from "./ui";
@@ -22,6 +22,8 @@ type Props = {
   onBack: () => void;
   /** Start a tutor session on this note and the concepts it is linked with. */
   onTeach: (noteId: string) => Promise<void>;
+  /** Show a capture in the Inbox (from a note's sources). */
+  onOpenCapture: (captureId: string) => void;
 };
 
 /** Tutor mastery of a note as a small ring and "n/5". */
@@ -44,8 +46,8 @@ export function MasteryChip({ mastery, className }: { mastery: number | null | u
   );
 }
 
-export function NotePanel({ noteId, onOpenNote, onClose, canGoBack, onBack, onTeach }: Props) {
-  const { vaultVersion, tutorVersion, attempt, status } = useApp();
+export function NotePanel({ noteId, onOpenNote, onClose, canGoBack, onBack, onTeach, onOpenCapture }: Props) {
+  const { vaultVersion, tutorVersion, attempt, status, graph, captures } = useApp();
   const [teaching, setTeaching] = useState(false);
   const [note, setNote] = useState<Note | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -71,8 +73,10 @@ export function NotePanel({ noteId, onOpenNote, onClose, canGoBack, onBack, onTe
     };
   }, [noteId, vaultVersion, tutorVersion]);
 
+  // The note left the vault while it was open: a graph chat merged it into another or deleted it.
+  const gone = graph !== null && !graph.nodes.some((n) => n.id === noteId);
   const loading = !error && note?.id !== noteId;
-  const current = note?.id === noteId ? note : null;
+  const current = note?.id === noteId && !(gone && error) ? note : null;
 
   const openExternal = useCallback(() => void attempt("Could not open the note", () => api.openNoteExternal(noteId)), [attempt, noteId]);
 
@@ -119,7 +123,18 @@ export function NotePanel({ noteId, onOpenNote, onClose, canGoBack, onBack, onTe
       </header>
 
       <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto">
-        {error ? (
+        {error && gone ? (
+          <div className="p-6" data-testid="note-gone">
+            <Trash2 className="h-5 w-5 text-faint" strokeWidth={1.5} aria-hidden="true" />
+            <p className="mt-3 font-medium text-fg">This note is no longer in your vault.</p>
+            <p className="mt-1 leading-relaxed text-muted">
+              It was merged into another note or moved to the trash{note?.id === noteId ? ` (“${note.title}”)` : ""}. Nothing is erased: the file is in <code className="font-mono text-[12px]">.trash/</code> in your vault folder.
+            </p>
+            <Button className="mt-4" onClick={onClose} data-testid="note-gone-close">
+              Close
+            </Button>
+          </div>
+        ) : error ? (
           <div className="p-6 text-muted">
             <p className="font-medium text-fg">This note could not be loaded.</p>
             <p className="mt-1 break-words">{error}</p>
@@ -136,6 +151,7 @@ export function NotePanel({ noteId, onOpenNote, onClose, canGoBack, onBack, onTe
               <Markdown markdown={noteBody(current.markdown, current.title)} links={current.links} onOpenNote={onOpenNote} />
             </div>
 
+            <Sources sources={current.sources ?? []} knownCaptures={captures} onOpenCapture={onOpenCapture} />
             <RefList title="Links" refs={current.links} onOpenNote={onOpenNote} empty="This note does not link to other notes yet." testid="note-links" />
             <RefList title="Backlinks" refs={current.backlinks} onOpenNote={onOpenNote} empty="No other notes link here yet." testid="note-backlinks" />
 
@@ -184,6 +200,52 @@ function NoteMeta({ note }: { note: Note }) {
         <Pill key={t}>#{t}</Pill>
       ))}
     </div>
+  );
+}
+
+/** Where the note's content came from: each page or document, and the capture that brought it in. */
+function Sources({ sources, knownCaptures, onOpenCapture }: { sources: NoteSource[]; knownCaptures: { id: string }[]; onOpenCapture: (id: string) => void }) {
+  if (sources.length === 0) return null;
+  return (
+    <section className="mt-7" data-testid="note-sources">
+      <SectionLabel>
+        Sources<span className="ml-1.5 font-normal tracking-normal normal-case">{sources.length}</span>
+      </SectionLabel>
+      <ul className="mt-2 flex flex-col gap-1">
+        {sources.map((s, i) => {
+          const host = hostOf(s.url);
+          const title = s.title.trim() || host || "Untitled source";
+          const capture = s.capture && knownCaptures.some((c) => c.id === s.capture) ? s.capture : null;
+          const Icon = s.url ? Globe : FileText;
+          return (
+            <li key={`${i}:${s.url ?? s.title}`} className="flex min-w-0 items-center gap-2 text-[13px]" data-source={s.url ?? s.title}>
+              <Icon className="h-3.5 w-3.5 shrink-0 text-faint" aria-hidden="true" />
+              {s.url ? (
+                <a href={s.url} target="_blank" rel="noreferrer noopener" className="min-w-0 truncate text-accent hover:underline" title={s.url}>
+                  {title}
+                </a>
+              ) : (
+                <span className="min-w-0 truncate text-fg" title={title}>
+                  {title}
+                </span>
+              )}
+              {host && host !== title && <span className="hidden shrink-0 text-[12px] text-faint sm:inline">{host}</span>}
+              {capture && (
+                <button
+                  type="button"
+                  onClick={() => onOpenCapture(capture)}
+                  title="Show the capture this came from in the Inbox"
+                  data-source-capture={capture}
+                  className="ml-auto inline-flex h-5.5 shrink-0 items-center gap-1 rounded-md px-1.5 text-[12px] text-muted hover:bg-hover hover:text-fg"
+                >
+                  <Inbox className="h-3 w-3" aria-hidden="true" /> Capture
+                </button>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </section>
   );
 }
 

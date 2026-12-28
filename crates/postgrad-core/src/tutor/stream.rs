@@ -70,6 +70,12 @@ impl TutorStream {
         self.started
     }
 
+    /// What the line fed last showed the agent's tools doing ("Editing
+    /// concepts/x.md"); see [`StreamParser::activity`].
+    pub fn activity(&self) -> &[String] {
+        self.inner.activity()
+    }
+
     /// All assistant text of the turn so far, skill map block included.
     pub fn text(&self) -> String {
         let mut parts: Vec<&str> = self
@@ -372,5 +378,52 @@ mod tests {
         assert!(!s.started());
         feed(&mut s, json!({"type":"turn.started"}));
         assert!(s.started());
+    }
+
+    #[test]
+    fn activity_is_the_tool_lines_and_not_what_the_agent_says() {
+        let mut s = TutorStream::new(AgentKind::Claude, Path::new("/v"));
+        feed(
+            &mut s,
+            json!({"type":"system","subtype":"init","session_id":"s1","model":"m"}),
+        );
+        assert!(s.activity().is_empty());
+        feed(
+            &mut s,
+            assistant(json!([
+                {"type":"text","text":"Merging the two notes."},
+                {"type":"tool_use","id":"t1","name":"Edit","input":{"file_path":"/v/concepts/a.md"}},
+                {"type":"tool_use","id":"t2","name":"Grep","input":{"pattern":"[[B]]"}}
+            ])),
+        );
+        assert_eq!(
+            s.activity(),
+            ["Editing concepts/a.md", "Searching notes for \"[[B]]\""]
+        );
+        // Only the line fed last counts.
+        feed(&mut s, delta("Done."));
+        assert!(s.activity().is_empty());
+        feed(
+            &mut s,
+            json!({"type":"result","subtype":"success","is_error":false,"result":"Done.","session_id":"s1"}),
+        );
+        assert!(s.activity().is_empty());
+
+        let mut s = TutorStream::new(AgentKind::Codex, Path::new("/v"));
+        feed(
+            &mut s,
+            json!({"type":"item.completed","item":{"type":"file_change","changes":[
+                {"path":"/v/concepts/a.md","kind":"update"},
+                {"path":"/v/concepts/b.md","kind":"delete"}]}}),
+        );
+        assert_eq!(
+            s.activity(),
+            ["Editing concepts/a.md", "Deleting concepts/b.md"]
+        );
+        feed(
+            &mut s,
+            json!({"type":"item.completed","item":{"type":"agent_message","text":"Merged."}}),
+        );
+        assert!(s.activity().is_empty());
     }
 }

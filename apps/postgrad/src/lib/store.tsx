@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api } from "./api";
+import { captureToastBody } from "./captures";
 import { appendLog } from "./logs";
 import { tutorDispatch } from "./tutorStore";
 import type { AgentRun, Capture, Graph, NoticeAction, ReviewStats, Settings, Status, TutorSession, TutorStartArgs } from "./types";
@@ -48,12 +49,19 @@ type AppActions = {
   /** Trigger the macOS Screen Recording prompt and open the right System Settings pane. */
   grantScreenRecording(): Promise<void>;
   restartApp(): Promise<void>;
-  startTutor(args: TutorStartArgs): Promise<TutorSession | undefined>;
+  /** Start a session. A failure is a toast, or with `onError` is handed to the caller to show inline. */
+  startTutor(args: TutorStartArgs, onError?: (message: string) => void): Promise<TutorSession | undefined>;
   /** Fetch a session's conversation (once; later messages arrive by events). */
   loadTutorThread(id: string): Promise<void>;
-  sendTutor(id: string, text: string): Promise<boolean>;
+  /**
+   * Send a message. `contextNoteIds` are the notes open or selected (graph chat only). With
+   * `quiet`, a failure is returned as `error` for the caller to show inline instead of a toast.
+   */
+  sendTutor(id: string, text: string, contextNoteIds?: string[], quiet?: boolean): Promise<SendResult>;
   deleteTutor(id: string): Promise<boolean>;
 };
+
+export type SendResult = { ok: true } | { ok: false; error: string };
 
 const Ctx = createContext<(AppData & AppActions) | null>(null);
 
@@ -154,12 +162,18 @@ export function AppProvider({ children, onOpenInbox }: { children: ReactNode; on
   }, [attempt]);
 
   const startTutor = useCallback(
-    async (args: TutorStartArgs) => {
-      const session = await attempt("Could not start the session", () => api.tutorStart(args));
-      if (session) tutorDispatch({ type: "thread", session, messages: [] });
-      return session;
+    async (args: TutorStartArgs, onError?: (message: string) => void) => {
+      try {
+        const session = await api.tutorStart(args);
+        tutorDispatch({ type: "thread", session, messages: [] });
+        return session;
+      } catch (e) {
+        if (onError) onError(errorMessage(e));
+        else toast({ tone: "error", title: "Could not start the session", body: errorMessage(e) });
+        return undefined;
+      }
     },
-    [attempt],
+    [toast],
   );
 
   const loadTutorThread = useCallback(async (id: string) => {
@@ -168,13 +182,18 @@ export function AppProvider({ children, onOpenInbox }: { children: ReactNode; on
   }, []);
 
   const sendTutor = useCallback(
-    async (id: string, text: string) => {
-      const message = await attempt("Could not send your message", () => api.tutorSend(id, text));
-      if (!message) return false;
-      tutorDispatch({ type: "message", sessionId: id, message });
-      return true;
+    async (id: string, text: string, contextNoteIds: string[] = [], quiet = false): Promise<SendResult> => {
+      try {
+        const message = await api.tutorSend(id, text, contextNoteIds);
+        tutorDispatch({ type: "message", sessionId: id, message });
+        return { ok: true };
+      } catch (e) {
+        const error = errorMessage(e);
+        if (!quiet) toast({ tone: "error", title: "Could not send your message", body: error });
+        return { ok: false, error };
+      }
     },
-    [attempt],
+    [toast],
   );
 
   const deleteTutor = useCallback(
@@ -241,7 +260,7 @@ export function AppProvider({ children, onOpenInbox }: { children: ReactNode; on
     const offs = [
       api.on("capture:created", (c) => {
         setData((d) => ({ ...d, captures: upsert(d.captures, c) }));
-        toast({ tone: "ok", title: "Captured", body: c.title, action: { label: "Inbox", run: () => openInbox.current() } });
+        toast({ tone: "ok", title: "Captured", body: captureToastBody(c), action: { label: "Inbox", run: () => openInbox.current() } });
       }),
       api.on("capture:updated", (c) => setData((d) => ({ ...d, captures: upsert(d.captures, c) }))),
       api.on("capture:deleted", ({ id }) => setData((d) => ({ ...d, captures: d.captures.filter((c) => c.id !== id) }))),
@@ -262,6 +281,7 @@ export function AppProvider({ children, onOpenInbox }: { children: ReactNode; on
       }),
       api.on("tutor:delta", (d) => tutorDispatch({ type: "delta", ...d })),
       api.on("tutor:message", (m) => tutorDispatch({ type: "message", ...m })),
+      api.on("tutor:activity", (a) => tutorDispatch({ type: "activity", ...a })),
       api.on("settings:changed", (settings) => setData((d) => ({ ...d, settings }))),
       api.on("agent:run", (run) => {
         setData((d) => ({ ...d, runs: upsert(d.runs, run) }));
@@ -278,6 +298,8 @@ export function AppProvider({ children, onOpenInbox }: { children: ReactNode; on
         setData((d) => ({ ...d, vaultVersion: d.vaultVersion + 1 }));
         quiet(refreshGraph());
         quiet(refreshStats());
+        // A graph chat can merge or delete notes, which changes what a capture points at.
+        quiet(refreshCaptures());
       }),
     ];
     return () => offs.forEach((off) => off());

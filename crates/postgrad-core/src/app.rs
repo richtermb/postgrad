@@ -12,21 +12,22 @@ use chrono::{Local, SecondsFormat, Utc};
 use crate::agent::runner::DEFAULT_TIMEOUT;
 use crate::agent::{
     build_command, build_tutor_command, choose_agent, conclude, detect_agents, prompts, run_agent,
-    run_process, runs, AgentInvocation, AgentKind, AgentRun, CancelToken, DetectedAgents,
-    Permissions, RunKind, RunOptions, RunStatus, Status, TutorInvocation,
+    run_process, runs, AgentInvocation, AgentKind, AgentRun, CancelToken, ChatAccess,
+    DetectedAgents, Permissions, RunKind, RunOptions, RunStatus, Status, TutorInvocation,
 };
 use crate::capture::{self, Capture, CaptureStatus, NewCapture};
 use crate::error::{Error, Result};
 use crate::events::{Event, EventBus};
-use crate::notes::{BrokenLink, Graph, Note, SearchHit, VaultIndex};
+use crate::migrate::{self, MigrationReport};
+use crate::notes::{sweep_trash, BrokenLink, Graph, Note, SearchHit, VaultIndex};
 use crate::settings::{AppConfig, Settings};
 use crate::shake::ShakeDetector;
 use crate::srs::{Card, Clock, ReviewStats, SrsStore, SyncReport};
 use crate::tutor::store::StoredSession;
 use crate::tutor::stream::TutorStream;
 use crate::tutor::{
-    self, skillmap, TutorMessage, TutorRole, TutorSession, TutorStatus, TutorTranscript,
-    DEFAULT_TARGET_LEVEL, MAX_LEVEL,
+    self, skillmap, TutorKind, TutorMessage, TutorRole, TutorSession, TutorStatus, TutorTranscript,
+    CURATOR_TITLE, DEFAULT_TARGET_LEVEL, MAX_LEVEL,
 };
 use crate::vault::{home_dir, Vault};
 
@@ -38,10 +39,38 @@ pub const TUTOR_TURN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const MAX_TUTOR_TITLE_CHARS: usize = 80;
 /// Longest message the user can send to the tutor.
 const MAX_TUTOR_MESSAGE_CHARS: usize = 20_000;
+/// Most open notes named to the agent with one message.
+const MAX_CONTEXT_NOTES: usize = 20;
 
+/// Whatever is writing the vault right now: an ingest or reorganize run, or
+/// one turn of a graph chat. There is only ever one.
 struct ActiveRun {
     id: String,
     cancel: CancelToken,
+    /// A graph chat turn rather than an agent run.
+    curator: bool,
+}
+
+/// A graph chat turn's hold on the single vault-writing slot. Released when
+/// the turn is over, however it ends.
+struct VaultClaim {
+    inner: Arc<Inner>,
+    id: String,
+}
+
+impl VaultClaim {
+    fn release(&self) {
+        let mut active = lock(&self.inner.active);
+        if active.as_ref().is_some_and(|run| run.id == self.id) {
+            *active = None;
+        }
+    }
+}
+
+impl Drop for VaultClaim {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 struct Inner {
@@ -54,9 +83,9 @@ struct Inner {
     /// path in the future).
     agents_override: Mutex<Option<DetectedAgents>>,
     agent_timeout: Mutex<Duration>,
-    /// The tutor turns in progress, by session id. Held while a session
-    /// file is read-modified-written, so those never interleave. Lock order:
-    /// `active`, then `tutor`, then `settings`.
+    /// The chat turns in progress (tutor and graph chat), by session id.
+    /// Held while a session file is read-modified-written, so those never
+    /// interleave. Lock order: `active`, then `tutor`, then `settings`.
     tutor: Mutex<HashMap<String, CancelToken>>,
     tutor_timeout: Mutex<Duration>,
 }
@@ -68,6 +97,19 @@ struct TutorTurn {
     /// Id the tutor's message will have; deltas carry it too.
     message_id: String,
     cancel: CancelToken,
+    /// The notes the user has open, as `(id, title)`: named to the agent
+    /// with the user's message.
+    context: Vec<(String, String)>,
+    /// Held by a graph chat turn, which writes the vault.
+    claim: Option<VaultClaim>,
+}
+
+impl TutorTurn {
+    fn release_vault(&self) {
+        if let Some(claim) = &self.claim {
+            claim.release();
+        }
+    }
 }
 
 /// Ends a tutor turn that did not end itself (a panic in the turn thread),
@@ -122,6 +164,37 @@ fn now_string() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
+/// Brings the vault's file names and links in line with the conventions
+/// ([`migrate::migrate`]) and carries along what is keyed by note id outside
+/// the notes: the cards' review history and the tutor sessions. Returns the
+/// report and the sessions that were changed. The caller holds whatever
+/// serializes writes to the session files.
+fn migrate_vault(
+    vault: &Vault,
+    srs: &mut SrsStore,
+) -> Result<(MigrationReport, Vec<TutorSession>)> {
+    let (report, index) = migrate::migrate(vault)?;
+    let mut lines = Vec::new();
+    for rename in &report.renamed {
+        let moved = srs.rename_note(&rename.from, &rename.to)?;
+        if moved > 0 {
+            lines.push(format!(
+                "kept the review history of {moved} card(s) of {}.md",
+                rename.to
+            ));
+        }
+    }
+    let sessions = tutor::store::canonicalize_refs(vault, &index);
+    for session in &sessions {
+        lines.push(format!(
+            "updated the note references of chat session {}",
+            session.id
+        ));
+    }
+    migrate::log(vault, &lines);
+    Ok((report, sessions))
+}
+
 /// Handle to the app core. Cheap to clone; `Send + Sync`.
 #[derive(Clone)]
 pub struct Postgrad {
@@ -138,11 +211,16 @@ impl Postgrad {
         if !AppConfig::path(&config_dir).exists() || !vault.settings_path().exists() {
             settings = settings.save(&config_dir)?;
         }
-        let srs = SrsStore::open(&vault.db_path())?;
+        let mut srs = SrsStore::open(&vault.db_path())?;
 
         // Clean up after a previous session that ended mid-run.
         runs::recover_interrupted(&vault, Utc::now())?;
         tutor::store::recover_interrupted(&vault);
+        // Notes an agent marked for removal just before the app last stopped.
+        let _ = sweep_trash(&vault);
+        // File names and links as Obsidian needs them. A vault that cannot
+        // be tidied is still opened.
+        let _ = migrate_vault(&vault, &mut srs);
         for stuck in capture::list(&vault)? {
             if stuck.status == CaptureStatus::Processing {
                 capture::set_status(&vault, &stuck.id, CaptureStatus::Pending, None)?;
@@ -208,7 +286,9 @@ impl Postgrad {
                 let vault = settings.vault();
                 vault.init()?;
                 tutor::store::recover_interrupted(&vault);
-                let srs = SrsStore::open(&vault.db_path())?;
+                let mut srs = SrsStore::open(&vault.db_path())?;
+                let _ = sweep_trash(&vault);
+                let _ = migrate_vault(&vault, &mut srs);
                 *lock(&self.inner.srs) = srs;
             }
             *current = settings.clone().save(&self.inner.config_dir)?;
@@ -267,7 +347,9 @@ impl Postgrad {
     /// gathers the screenshot and hints first). With `autoProcess` on, the
     /// agent is started in the background unless it is already running.
     pub fn add_capture(&self, new: NewCapture) -> Result<Capture> {
-        let (capture, created) = capture::add(&self.vault(), new, Utc::now())?;
+        let vault = self.vault();
+        let (capture, created) = capture::add(&vault, new, Utc::now())?;
+        let capture = Self::with_notes(&vault, vec![capture]).remove(0);
         if created {
             self.emit(Event::CaptureCreated(capture.clone()));
             self.auto_process();
@@ -277,7 +359,20 @@ impl Postgrad {
 
     /// Captures, newest first.
     pub fn list_captures(&self) -> Result<Vec<Capture>> {
-        capture::list(&self.vault())
+        let vault = self.vault();
+        Ok(Self::with_notes(&vault, capture::list(&vault)?))
+    }
+
+    /// The captures with their `notes` as canonical ids of notes that exist
+    /// (the agent writes that list by hand).
+    fn with_notes(vault: &Vault, mut captures: Vec<Capture>) -> Vec<Capture> {
+        if captures.iter().any(|capture| !capture.notes.is_empty()) {
+            match VaultIndex::scan(vault) {
+                Ok(index) => capture::resolve_notes(&mut captures, &index),
+                Err(_) => captures.iter_mut().for_each(|c| c.notes.clear()),
+            }
+        }
+        captures
     }
 
     pub fn delete_capture(&self, id: &str) -> Result<()> {
@@ -293,6 +388,7 @@ impl Postgrad {
             return Err(Error::AgentBusy);
         }
         let capture = capture::set_status(&vault, id, CaptureStatus::Pending, None)?;
+        let capture = Self::with_notes(&vault, vec![capture]).remove(0);
         self.emit(Event::CaptureUpdated(capture.clone()));
         self.auto_process();
         Ok(capture)
@@ -389,8 +485,11 @@ impl Postgrad {
         let mut events = Vec::new();
         let job = {
             let mut active = lock(&self.inner.active);
-            if active.is_some() {
-                return Err(Error::AgentBusy);
+            match &*active {
+                // A graph chat turn is writing the vault.
+                Some(run) if run.curator => return Err(Error::CuratorBusy),
+                Some(_) => return Err(Error::AgentBusy),
+                None => {}
             }
             let settings = self.get_settings();
             let vault = settings.vault();
@@ -411,9 +510,10 @@ impl Postgrad {
                 for capture in pending {
                     let capture =
                         capture::set_status(&vault, &capture.id, CaptureStatus::Processing, None)?;
-                    events.push(Event::CaptureUpdated(capture.clone()));
                     captures.push(capture);
                 }
+                captures = Self::with_notes(&vault, captures);
+                events.extend(captures.iter().cloned().map(Event::CaptureUpdated));
             }
 
             let run = AgentRun {
@@ -432,6 +532,7 @@ impl Postgrad {
             *active = Some(ActiveRun {
                 id: run.id.clone(),
                 cancel: cancel.clone(),
+                curator: false,
             });
             events.push(Event::AgentRunUpdated(run.clone()));
             Job {
@@ -500,8 +601,19 @@ impl Postgrad {
             }
         });
 
+        // Notes the agent marked for removal leave the vault before anything
+        // reads it again, and whatever the agent named or linked some other
+        // way is put right.
+        let sweep_error = sweep_trash(&vault)
+            .err()
+            .or(self.normalize_vault(&vault).err())
+            .map(|err| err.to_string());
+
         // Whatever the agent did not explicitly settle is settled here, so a
-        // capture can never be left "processing" or be retried forever.
+        // capture can never be left "processing" or be retried forever. Each
+        // capture is announced again either way: the agent has given it a
+        // title and the list of notes it wrote.
+        let mut handled = Vec::new();
         for given in &captures {
             let Ok(current) = capture::get(&vault, &given.id) else {
                 continue; // deleted meanwhile
@@ -532,11 +644,18 @@ impl Postgrad {
                 }
             };
             if let Ok(updated) = updated {
-                self.emit(Event::CaptureUpdated(updated));
+                handled.push(updated);
             }
         }
+        for updated in Self::with_notes(&vault, handled) {
+            self.emit(Event::CaptureUpdated(updated));
+        }
 
-        let sync_error = self.sync_cards().err().map(|err| err.to_string());
+        let sync_error = self
+            .sync_cards()
+            .err()
+            .map(|err| err.to_string())
+            .or(sweep_error);
 
         run.status = outcome.status;
         run.finished_at = Some(now_string());
@@ -552,6 +671,47 @@ impl Postgrad {
     }
 
     // ----- notes --------------------------------------------------------
+
+    /// Runs the file-name and link migration on the vault (see
+    /// [`migrate::migrate`]), with the cards and the chat sessions following
+    /// the notes that were renamed. Returns whether anything changed; the
+    /// caller emits [`Event::VaultChanged`]. Only called while nothing else
+    /// writes the vault.
+    fn normalize_vault(&self, vault: &Vault) -> Result<bool> {
+        let (report, sessions) = {
+            let _turns = lock(&self.inner.tutor);
+            let mut srs = lock(&self.inner.srs);
+            migrate_vault(vault, &mut srs)?
+        };
+        let changed = report.changed() || !sessions.is_empty();
+        for session in sessions {
+            self.emit(Event::TutorSessionUpdated(session));
+        }
+        Ok(changed)
+    }
+
+    /// Tidies the vault now, as is done when it is opened and after every
+    /// agent run: empty notes Obsidian created for unresolved links go to
+    /// the trash, notes are renamed to their titles and links are rewritten
+    /// to file names. Refused while an agent is writing the vault. Emits
+    /// [`Event::VaultChanged`] when something changed.
+    pub fn tidy_vault(&self) -> Result<bool> {
+        let vault = self.vault();
+        let changed = {
+            // Held throughout, so that no run starts meanwhile.
+            let active = lock(&self.inner.active);
+            match &*active {
+                Some(run) if run.curator => return Err(Error::CuratorBusy),
+                Some(_) => return Err(Error::AgentBusy),
+                None => {}
+            }
+            self.normalize_vault(&vault)?
+        };
+        if changed {
+            self.emit(Event::VaultChanged);
+        }
+        Ok(changed)
+    }
 
     /// Scans the vault and brings the card database in line with it.
     fn refresh(&self) -> Result<(VaultIndex, SyncReport)> {
@@ -578,8 +738,9 @@ impl Postgrad {
 
     pub fn get_note(&self, id: &str) -> Result<Note> {
         let (index, _) = self.refresh()?;
+        // An id from before its note was renamed still finds the note.
         let canonical = index
-            .get(id)
+            .find(id)
             .map(|note| note.id.clone())
             .ok_or_else(|| Error::NotFound(format!("note {id}")))?;
         let cards = lock(&self.inner.srs).cards_for_note(&canonical)?;
@@ -624,12 +785,19 @@ impl Postgrad {
         })
     }
 
-    /// Starts a tutoring session on a topic, on a set of notes, or both (at
-    /// least one is required; only the notes given are covered). The session
-    /// is returned at once in `thinking` state while the tutor prepares its
-    /// first message in the background; that arrives as events.
+    /// Starts a chat session with the agent.
+    ///
+    /// `TutorKind::Tutor`: a tutoring session on a topic, on a set of notes,
+    /// or both (at least one is required; only the notes given are covered).
+    /// The session is returned at once in `thinking` state while the tutor
+    /// prepares its first message in the background; that arrives as events.
+    ///
+    /// `TutorKind::Curator`: a graph chat, in which the agent changes the
+    /// vault as the user asks. Topic and notes are optional. The session is
+    /// returned `idle` and nothing runs until the first [`Self::tutor_send`].
     pub fn tutor_start(
         &self,
+        kind: TutorKind,
         topic: Option<String>,
         note_ids: Vec<String>,
         target_level: Option<u8>,
@@ -637,7 +805,7 @@ impl Postgrad {
         let topic = topic
             .map(|topic| topic.split_whitespace().collect::<Vec<_>>().join(" "))
             .filter(|topic| !topic.is_empty());
-        if topic.is_none() && note_ids.is_empty() {
+        if kind == TutorKind::Tutor && topic.is_none() && note_ids.is_empty() {
             return Err(Error::Invalid(
                 "a tutoring session needs a topic or at least one note".to_string(),
             ));
@@ -652,7 +820,7 @@ impl Postgrad {
             let index = VaultIndex::scan(&vault)?;
             for id in &note_ids {
                 let note = index
-                    .get(id)
+                    .find(id)
                     .ok_or_else(|| Error::NotFound(format!("note {id}")))?;
                 if !notes.contains(&note.id) {
                     first_title.get_or_insert_with(|| note.title.clone());
@@ -660,10 +828,42 @@ impl Postgrad {
                 }
             }
         }
+        let (agent, _) = choose_agent(settings.agent, &self.agents()).ok_or(Error::NoAgent)?;
+        if kind == TutorKind::Curator {
+            let now = now_string();
+            let session = TutorSession {
+                id: capture::new_id(Utc::now()),
+                kind,
+                title: CURATOR_TITLE.to_string(),
+                topic: topic.unwrap_or_default(),
+                note_ids: notes,
+                agent,
+                created_at: now.clone(),
+                updated_at: now,
+                status: TutorStatus::Idle,
+                target_level: DEFAULT_TARGET_LEVEL,
+                skills: Vec::new(),
+                overall: 0.0,
+                completed: false,
+                error: None,
+            };
+            {
+                let _turns = lock(&self.inner.tutor);
+                tutor::store::save(
+                    &vault,
+                    &StoredSession {
+                        session: session.clone(),
+                        messages: Vec::new(),
+                        agent_session_id: None,
+                    },
+                )?;
+            }
+            self.emit(Event::TutorSessionUpdated(session.clone()));
+            return Ok(session);
+        }
         let topic = topic
             .or(first_title)
             .unwrap_or_else(|| "Untitled".to_string());
-        let (agent, _) = choose_agent(settings.agent, &self.agents()).ok_or(Error::NoAgent)?;
 
         let now = now_string();
         let target_level = target_level
@@ -676,6 +876,7 @@ impl Postgrad {
         let stored = StoredSession {
             session: TutorSession {
                 id: capture::new_id(Utc::now()),
+                kind,
                 title,
                 topic,
                 note_ids: notes,
@@ -697,6 +898,8 @@ impl Postgrad {
             session_id: stored.session.id.clone(),
             message_id: capture::new_id(Utc::now()),
             cancel: CancelToken::new(),
+            context: Vec::new(),
+            claim: None,
         };
         {
             let mut turns = lock(&self.inner.tutor);
@@ -708,9 +911,24 @@ impl Postgrad {
         Ok(stored.session)
     }
 
-    /// Sends the user's message and starts the tutor's reply in the
-    /// background. Refused while the tutor is still replying.
-    pub fn tutor_send(&self, id: &str, text: &str) -> Result<TutorMessage> {
+    /// Sends the user's message and starts the agent's reply in the
+    /// background. Refused while the session's previous reply is still being
+    /// written.
+    ///
+    /// `context_note_ids` are the notes the user has open or selected in the
+    /// graph. They are named to the agent ahead of the text, so that "this
+    /// note" means something, but are not part of the stored message.
+    ///
+    /// A graph chat turn writes the vault, so it is also refused while an
+    /// ingest or reorganize run ([`Error::AgentBusy`]) or another graph chat
+    /// turn ([`Error::CuratorBusy`]) is in progress; and while it runs, those
+    /// are refused in turn.
+    pub fn tutor_send(
+        &self,
+        id: &str,
+        text: &str,
+        context_note_ids: &[String],
+    ) -> Result<TutorMessage> {
         let text = text.trim();
         if text.is_empty() {
             return Err(Error::Invalid("the message is empty".to_string()));
@@ -721,12 +939,41 @@ impl Postgrad {
             )));
         }
         let vault = self.vault();
+        // Canonical ids of the open notes that exist, without repeats.
+        let mut context: Vec<(String, String)> = Vec::new();
+        if !context_note_ids.is_empty() {
+            let index = VaultIndex::scan(&vault)?;
+            for note in context_note_ids.iter().filter_map(|id| index.find(id)) {
+                if context.len() < MAX_CONTEXT_NOTES && context.iter().all(|(id, _)| *id != note.id)
+                {
+                    context.push((note.id.clone(), note.title.clone()));
+                }
+            }
+        }
         let (turn, message, session) = {
+            let mut active = lock(&self.inner.active);
             let mut turns = lock(&self.inner.tutor);
             if turns.contains_key(id) {
                 return Err(Error::TutorBusy);
             }
             let mut stored = tutor::store::load(&vault, id)?;
+            let curator = stored.session.kind == TutorKind::Curator;
+            if curator {
+                match &*active {
+                    Some(run) if run.curator => return Err(Error::CuratorBusy),
+                    Some(_) => return Err(Error::AgentBusy),
+                    None => {}
+                }
+                // The first message names the chat.
+                let first = stored
+                    .messages
+                    .iter()
+                    .all(|message| message.role != TutorRole::User);
+                let title = tutor::prompt::chat_title(text);
+                if first && !title.is_empty() {
+                    stored.session.title = title;
+                }
+            }
             let now = now_string();
             let message = TutorMessage {
                 id: capture::new_id(Utc::now()),
@@ -739,11 +986,28 @@ impl Postgrad {
             stored.session.error = None;
             stored.session.updated_at = now;
             tutor::store::save(&vault, &stored)?;
+            let cancel = CancelToken::new();
+            // Nothing below can fail, so the claim is never dropped (which
+            // locks `active`) while `active` is held here.
+            let claim = curator.then(|| {
+                let claim = VaultClaim {
+                    inner: self.inner.clone(),
+                    id: format!("chat-{}", stored.session.id),
+                };
+                *active = Some(ActiveRun {
+                    id: claim.id.clone(),
+                    cancel: cancel.clone(),
+                    curator: true,
+                });
+                claim
+            });
             let turn = TutorTurn {
                 vault: vault.clone(),
                 session_id: stored.session.id.clone(),
                 message_id: capture::new_id(Utc::now()),
-                cancel: CancelToken::new(),
+                cancel,
+                context,
+                claim,
             };
             turns.insert(turn.session_id.clone(), turn.cancel.clone());
             (turn, message, stored.session)
@@ -839,8 +1103,10 @@ impl Postgrad {
         }
     }
 
-    /// One reply of the tutor: one read-only agent process, which opens the
-    /// conversation or resumes the CLI's own record of it.
+    /// One reply of the agent in a chat: one agent process, which opens the
+    /// conversation or resumes the CLI's own record of it. Read-only for a
+    /// tutoring session; a graph chat turn writes the vault, after which the
+    /// notes marked for removal are moved to the trash and the cards synced.
     fn run_tutor_turn(&self, turn: &TutorTurn) {
         let mut guard = TutorTurnGuard {
             app: self,
@@ -848,6 +1114,7 @@ impl Postgrad {
             finished: false,
         };
         let fail = |error: String| {
+            turn.release_vault();
             self.settle_tutor_turn(turn, |stored| {
                 stored.session.status = TutorStatus::Failed;
                 stored.session.error = Some(error);
@@ -870,26 +1137,47 @@ impl Postgrad {
             ));
         };
 
-        let system_prompt = tutor::prompt::system_prompt(
-            &stored.session.topic,
-            &stored.session.note_ids,
-            stored.session.target_level,
-        );
-        let last_user_text = stored
+        let curator = stored.session.kind == TutorKind::Curator;
+        let web_access = self.get_settings().agent_web_access;
+        let system_prompt = if curator {
+            tutor::prompt::curator_prompt(web_access, Local::now().date_naive())
+        } else {
+            tutor::prompt::system_prompt(
+                &stored.session.topic,
+                &stored.session.note_ids,
+                stored.session.target_level,
+            )
+        };
+        let last_user = stored
             .messages
             .iter()
-            .rev()
-            .find(|message| message.role == TutorRole::User)
-            .map(|message| message.text.as_str());
-        let text = match (&stored.agent_session_id, last_user_text) {
+            .rposition(|message| message.role == TutorRole::User);
+        // What the user said, preceded by the notes they have open.
+        let said =
+            last_user.map(|i| tutor::prompt::with_context(&stored.messages[i].text, &turn.context));
+        let text = match (&stored.agent_session_id, said, last_user) {
             // The agent holds the conversation: it only needs what is new.
-            (Some(_), Some(text)) => text.to_string(),
-            // No conversation with the agent yet (the first turn, or every
+            (Some(_), Some(said), _) => said,
+            // A graph chat with no conversation with the agent yet: its
+            // first message, or the agent lost (or never had) the rest.
+            (None, Some(said), Some(i)) if curator => {
+                tutor::prompt::curator_turn(&said, &stored.messages[..i])
+            }
+            (_, None, _) if curator => {
+                guard.finished = true;
+                return fail("there is no message to answer".to_string());
+            }
+            // No conversation with the tutor yet (the first turn, or every
             // earlier one failed before the agent answered).
-            (_, said) => tutor::prompt::opening_turn(said, &stored.session.skills),
+            (_, said, _) => tutor::prompt::opening_turn(said.as_deref(), &stored.session.skills),
         };
         let command = build_tutor_command(&TutorInvocation {
             kind: agent,
+            access: if curator {
+                ChatAccess::Write { web: web_access }
+            } else {
+                ChatAccess::ReadOnly
+            },
             binary: &binary,
             vault: turn.vault.root(),
             system_prompt: &system_prompt,
@@ -908,7 +1196,16 @@ impl Postgrad {
         let mut stream = TutorStream::new(agent, turn.vault.root());
         let mut shown = String::new();
         let (end, mut log) = run_process(&command, &options, &mut |source, raw| {
-            if !stream.feed(source, raw) {
+            let changed = stream.feed(source, raw);
+            if curator {
+                for line in stream.activity() {
+                    self.emit(Event::TutorActivity {
+                        session_id: turn.session_id.clone(),
+                        line: line.clone(),
+                    });
+                }
+            }
+            if !changed {
                 return;
             }
             let visible = skillmap::visible(&stream.text());
@@ -935,6 +1232,23 @@ impl Postgrad {
             && outcome.status == RunStatus::Failed
             && !stream.started();
 
+        // Whatever a graph chat turn did to the vault, and however it ended:
+        // the notes it marked for removal leave the vault and the cards
+        // follow the notes, before the vault is free for the next writer.
+        let vault_error = if curator {
+            let swept = sweep_trash(&turn.vault)
+                .err()
+                .or(self.normalize_vault(&turn.vault).err());
+            let synced = self.sync_cards().err();
+            turn.release_vault();
+            swept.or(synced).map(|err| err.to_string())
+        } else {
+            None
+        };
+
+        // The tutor names notes by path, and may remember a path from before
+        // a note was renamed.
+        let index = VaultIndex::scan(&turn.vault).ok();
         guard.finished = true;
         self.settle_tutor_turn(turn, |stored| {
             if let Some(id) = stream.session_id() {
@@ -942,11 +1256,18 @@ impl Postgrad {
             }
             match outcome.status {
                 RunStatus::Succeeded if !extracted.text.is_empty() => {
-                    if let Some(Ok(map)) = extracted.map {
+                    if let (Some(Ok(map)), false) = (extracted.map, curator) {
                         stored.session.apply(map);
+                        if let Some(index) = &index {
+                            tutor::store::canonicalize_skills(&mut stored.session.skills, index);
+                        }
                     }
                     stored.session.status = TutorStatus::Idle;
-                    stored.session.error = None;
+                    // The reply stands; what went wrong afterwards is shown
+                    // with it.
+                    stored.session.error = vault_error.map(|err| {
+                        format!("the vault could not be tidied after this reply: {err}")
+                    });
                     Some(TutorMessage {
                         id: turn.message_id.clone(),
                         role: TutorRole::Tutor,
@@ -961,16 +1282,25 @@ impl Postgrad {
                 }
                 _ => {
                     stored.session.status = TutorStatus::Failed;
-                    let error = outcome
-                        .error
-                        .unwrap_or_else(|| "the tutor did not reply".to_string());
+                    let error = outcome.error.unwrap_or_else(|| {
+                        if curator {
+                            "the agent did not reply".to_string()
+                        } else {
+                            "the tutor did not reply".to_string()
+                        }
+                    });
                     stored.session.error = Some(if lost {
                         // Open a new conversation next time instead of
                         // failing the same way for ever.
                         stored.agent_session_id = None;
+                        let restart = if curator {
+                            "with a recap of this chat"
+                        } else {
+                            "from the skill map"
+                        };
                         format!(
                             "{error} (the agent no longer has this conversation; \
-                             your next message starts it again from the skill map)"
+                             your next message starts it again {restart})"
                         )
                     } else {
                         error
@@ -979,6 +1309,11 @@ impl Postgrad {
                 }
             }
         });
+        if curator {
+            self.emit(Event::VaultChanged);
+            // Captures that arrived while the chat held the vault.
+            self.auto_process();
+        }
     }
 
     // ----- reviews ------------------------------------------------------

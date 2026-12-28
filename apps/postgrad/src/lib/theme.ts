@@ -61,6 +61,9 @@ export type GraphPalette = {
   label: string;
   halo: string;
   selected: string;
+  /** Nodes picked with shift-click (the graph chat's context): ring and soft fill. */
+  picked: string;
+  pickedSoft: string;
 };
 
 export const graphPalettes: Record<Theme, GraphPalette> = {
@@ -76,6 +79,8 @@ export const graphPalettes: Record<Theme, GraphPalette> = {
     label: "#d9dbe2",
     halo: "#131417",
     selected: "#ffffff",
+    picked: "#5fd4e0",
+    pickedSoft: "rgba(95,212,224,0.20)",
   },
   light: {
     concept: "#4651c9",
@@ -89,5 +94,7 @@ export const graphPalettes: Record<Theme, GraphPalette> = {
     label: "#2a2c33",
     halo: "#f6f6f3",
     selected: "#14151a",
+    picked: "#0b8494",
+    pickedSoft: "rgba(11,132,148,0.16)",
   },
 };

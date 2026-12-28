@@ -32,9 +32,10 @@ The screenshots show built-in sample data.
 3. **Vault.** The notes go into a vault of plain Markdown files, by default
    `~/postgrad`:
    - `inbox/` holds the raw captures.
-   - `sources/` holds one note per thing you captured.
    - `concepts/` holds one note per concept, linked to other notes with
-     `[[wikilinks]]`, each with flashcards.
+     `[[wikilinks]]`, each with flashcards and a record of where you read
+     about it.
+   - `.trash/` holds notes the agent removed, so you can get them back.
 4. **Graph and review.** The app shows an Obsidian-like graph of the notes and
    runs spaced-repetition reviews of the flashcards, using FSRS-style
    scheduling.
@@ -45,9 +46,16 @@ The screenshots show built-in sample data.
    skill map of levels 0 to 5 per subskill that only rises on demonstrated
    understanding. The tutor reads your vault and never edits it.
 
-The vault is plain Markdown, so it also opens in Obsidian.
+6. **Graph chat.** On the graph, open the chat to manage the vault in plain
+   language: merge duplicates, retitle, split, relink or delete notes. Deleted
+   notes go to `.trash/` inside the vault.
+
+The vault is plain Markdown and also opens in Obsidian: a note's file name is
+its title, so `[[links]]` resolve there too.
 
 ![A tutoring session with its skill map](docs/screenshots/tutor.png)
+
+![Merging two notes through the graph chat](docs/screenshots/graph-chat.png)
 
 ## Privacy
 

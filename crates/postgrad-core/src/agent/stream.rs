@@ -22,6 +22,9 @@ pub struct StreamParser {
     canonical_vault: Option<PathBuf>,
     summary: Option<String>,
     error: Option<String>,
+    /// The progress lines of the line fed last that describe a tool at work
+    /// (a file read or written, a search), as opposed to what the agent said.
+    activity: Vec<String>,
     stdout_tail: VecDeque<String>,
     stderr_tail: VecDeque<String>,
 }
@@ -60,6 +63,7 @@ impl StreamParser {
             canonical_vault: std::fs::canonicalize(vault).ok(),
             summary: None,
             error: None,
+            activity: Vec::new(),
             stdout_tail: VecDeque::new(),
             stderr_tail: VecDeque::new(),
         }
@@ -68,6 +72,7 @@ impl StreamParser {
     /// Consumes one output line. Returns a progress line worth showing, if
     /// the line carries one.
     pub fn feed(&mut self, stream: Stream, raw: &str) -> Option<String> {
+        self.activity.clear();
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return None;
@@ -90,6 +95,13 @@ impl StreamParser {
             AgentKind::Codex => self.codex_event(&event),
         };
         (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+
+    /// What the line fed last showed the agent's tools doing ("Editing
+    /// concepts/x.md"): the subset of its progress lines that is not the
+    /// agent's own words or the start and end of the run.
+    pub fn activity(&self) -> &[String] {
+        &self.activity
     }
 
     /// The agent's closing message: Claude's `result` event, Codex's last
@@ -136,10 +148,14 @@ impl StreamParser {
                                 lines.push(clip(text, MAX_PROGRESS_CHARS));
                             }
                         }
-                        "tool_use" => lines.push(self.claude_tool(
-                            block["name"].as_str().unwrap_or("tool"),
-                            &block["input"],
-                        )),
+                        "tool_use" => {
+                            let line = self.claude_tool(
+                                block["name"].as_str().unwrap_or("tool"),
+                                &block["input"],
+                            );
+                            self.activity.push(line.clone());
+                            lines.push(line);
+                        }
                         _ => {}
                     }
                 }
@@ -211,7 +227,9 @@ impl StreamParser {
                     }
                     "command_execution" if !done => {
                         if let Some(command) = text_of(&item["command"]) {
-                            lines.push(format!("Running {}", clip(command, 120)));
+                            let line = format!("Running {}", clip(command, 120));
+                            self.activity.push(line.clone());
+                            lines.push(line);
                         }
                     }
                     "file_change" if done => {
@@ -224,14 +242,18 @@ impl StreamParser {
                                 "delete" => "Deleting",
                                 _ => "Editing",
                             };
-                            lines.push(format!("{verb} {}", self.rel(path)));
+                            let line = format!("{verb} {}", self.rel(path));
+                            self.activity.push(line.clone());
+                            lines.push(line);
                         }
                     }
                     "web_search" if !done => {
-                        lines.push(match text_of(&item["query"]) {
+                        let line = match text_of(&item["query"]) {
                             Some(query) => format!("Searching the web: {}", clip(query, 120)),
                             None => "Searching the web".to_string(),
-                        });
+                        };
+                        self.activity.push(line.clone());
+                        lines.push(line);
                     }
                     "error" => {
                         if let Some(message) = text_of(&item["message"]) {

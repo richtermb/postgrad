@@ -20,6 +20,8 @@ pub enum Error {
     AgentBusy,
     #[error("the tutor is still replying")]
     TutorBusy,
+    #[error("the graph chat is changing the vault: wait for its reply to finish")]
+    CuratorBusy,
     #[error("there are no pending captures to process")]
     NothingToProcess,
     #[error("agent error: {0}")]

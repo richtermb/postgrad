@@ -8,9 +8,10 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use super::{TutorMessage, TutorSession, TutorStatus};
+use super::{TutorMessage, TutorSession, TutorSkill, TutorStatus};
 use crate::capture::validate_id;
 use crate::error::{Error, Result};
+use crate::notes::VaultIndex;
 use crate::vault::{atomic_write, Vault};
 
 /// Everything kept about one session.
@@ -107,6 +108,46 @@ pub fn recover_interrupted(vault: &Vault) -> Vec<TutorSession> {
     changed
 }
 
+/// Rewrites the note references of every session (the notes it covers and
+/// the notes of its skill map) to the ids those notes have now: notes get
+/// renamed. References that match no note are kept. Returns the sessions
+/// that were changed. The caller holds whatever serializes session writes.
+pub fn canonicalize_refs(vault: &Vault, index: &VaultIndex) -> Vec<TutorSession> {
+    let canonical = |reference: &str| index.find(reference).map(|note| note.id.clone());
+    let mut changed = Vec::new();
+    for mut stored in load_all(vault) {
+        let before = (
+            stored.session.note_ids.clone(),
+            stored.session.skills.clone(),
+        );
+        let mut note_ids: Vec<String> = Vec::new();
+        for id in &stored.session.note_ids {
+            let id = canonical(id).unwrap_or_else(|| id.clone());
+            if !note_ids.contains(&id) {
+                note_ids.push(id);
+            }
+        }
+        stored.session.note_ids = note_ids;
+        canonicalize_skills(&mut stored.session.skills, index);
+        if (&stored.session.note_ids, &stored.session.skills) != (&before.0, &before.1)
+            && save(vault, &stored).is_ok()
+        {
+            changed.push(stored.session);
+        }
+    }
+    changed
+}
+
+/// Points each subskill's `note` at the id the note has now, when it is
+/// written some other way (an old id, a title, a path with `.md`).
+pub fn canonicalize_skills(skills: &mut [TutorSkill], index: &VaultIndex) {
+    for skill in skills {
+        if let Some(note) = skill.note.as_deref().and_then(|note| index.find(note)) {
+            skill.note = Some(note.id.clone());
+        }
+    }
+}
+
 /// For every note a session's skill map points at: the highest level any
 /// session records for it. Keys are lowercase note ids.
 pub fn mastery(vault: &Vault) -> HashMap<String, u8> {
@@ -139,6 +180,7 @@ mod tests {
         StoredSession {
             session: TutorSession {
                 id: id.into(),
+                kind: Default::default(),
                 title: "T".into(),
                 topic: "T".into(),
                 note_ids: vec![],
@@ -201,6 +243,33 @@ mod tests {
         assert!(matches!(load(&vault, "s-01"), Err(Error::NotFound(_))));
         assert!(matches!(delete(&vault, "s-01"), Err(Error::NotFound(_))));
         assert!(matches!(load(&vault, "../x"), Err(Error::Invalid(_))));
+    }
+
+    #[test]
+    fn sessions_stored_without_a_kind_are_tutoring_sessions() {
+        let (_dir, vault) = vault();
+        let mut curator = stored("s-02", TutorStatus::Idle, &[]);
+        curator.session.kind = crate::tutor::TutorKind::Curator;
+        save(&vault, &curator).unwrap();
+        save(&vault, &stored("s-01", TutorStatus::Idle, &[])).unwrap();
+
+        // What a session file written before the graph chat looks like.
+        let path = dir(&vault).join("s-01.json");
+        let mut raw: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw["session"]["kind"], "tutor");
+        raw["session"].as_object_mut().unwrap().remove("kind");
+        fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+
+        let old = load(&vault, "s-01").unwrap();
+        assert_eq!(old.session.kind, crate::tutor::TutorKind::Tutor);
+        assert_eq!(old.messages.len(), 1);
+        assert_eq!(
+            load(&vault, "s-02").unwrap().session.kind,
+            crate::tutor::TutorKind::Curator
+        );
+        let raw: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir(&vault).join("s-02.json")).unwrap()).unwrap();
+        assert_eq!(raw["session"]["kind"], "curator");
     }
 
     #[test]

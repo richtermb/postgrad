@@ -13,6 +13,7 @@ pub mod cards;
 pub mod error;
 pub mod events;
 pub mod frontmatter;
+pub mod migrate;
 pub mod notes;
 pub mod settings;
 pub mod shake;
@@ -25,9 +26,14 @@ pub use app::{Postgrad, INGEST_BATCH_SIZE};
 pub use capture::{Capture, CaptureStatus, NewCapture};
 pub use error::{Error, Result};
 pub use events::Event;
-pub use notes::{BrokenLink, Graph, GraphEdge, GraphNode, Note, NoteKind, NoteRef, SearchHit};
+pub use migrate::MigrationReport;
+pub use notes::{
+    BrokenLink, Graph, GraphEdge, GraphNode, Note, NoteKind, NoteRef, NoteSource, SearchHit,
+};
 pub use settings::{AgentPreference, AppConfig, Settings};
 pub use shake::{Sensitivity, ShakeConfig, ShakeDetector, ShakeEvent};
 pub use srs::{Card, CardState, ReviewStats, SyncReport};
-pub use tutor::{TutorMessage, TutorRole, TutorSession, TutorSkill, TutorStatus, TutorTranscript};
+pub use tutor::{
+    TutorKind, TutorMessage, TutorRole, TutorSession, TutorSkill, TutorStatus, TutorTranscript,
+};
 pub use vault::Vault;

@@ -1,6 +1,6 @@
-import { ArrowDown, ArrowUp, Check, MessagesSquare, PanelRight, Plus, RotateCcw, Search, Square, Trash2, X } from "lucide-react";
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
-import { Markdown } from "../components/Markdown";
+import { Check, MessagesSquare, PanelRight, Plus, Search, Trash2, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ChatComposer, ChatMessages, ChatRetry, JumpToLatest, useChatThread, useStickToBottom, useWidth } from "../components/Chat";
 import { NoAgentNotice } from "../components/NoAgentNotice";
 import { KindIcon } from "../components/NotePanel";
 import { SkillMap } from "../components/SkillMap";
@@ -8,10 +8,11 @@ import { Button, IconButton, Pill, Segmented, Spinner, cx } from "../components/
 import { api } from "../lib/api";
 import { relativeTime } from "../lib/format";
 import { tagCounts } from "../lib/graph";
-import { errorMessage, useApp } from "../lib/store";
-import { BEGIN_TEXT, DEFAULT_TARGET, needsRetry, notesWithTag, QUICK_ACTIONS, retryText, teachNoteIds, visibleMessages } from "../lib/tutor";
+import { sessionsOfKind } from "../lib/curator";
+import { useApp } from "../lib/store";
+import { BEGIN_TEXT, DEFAULT_TARGET, needsRetry, notesWithTag, QUICK_ACTIONS, retryText, teachNoteIds } from "../lib/tutor";
 import { useTutor } from "../lib/tutorStore";
-import type { NoteRef, SearchHit, TutorMessage, TutorSession } from "../lib/types";
+import type { NoteRef, SearchHit, TutorSession } from "../lib/types";
 import { agentName } from "./InboxScreen";
 
 type Props = {
@@ -25,22 +26,11 @@ type Props = {
 const MAP_MIN_WIDTH = 1030;
 const LIST_MIN_WIDTH = 600;
 
-function useWidth(ref: RefObject<HTMLElement | null>): number | null {
-  const [width, setWidth] = useState<number | null>(null);
-  useLayoutEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    setWidth(el.clientWidth);
-    const ro = new ResizeObserver(() => setWidth(el.clientWidth));
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [ref]);
-  return width;
-}
-
 export function TutorScreen({ sessionId, onOpenSession, onOpenNote }: Props) {
   const { status, ready } = useApp();
-  const sessions = useTutor((s) => s.sessions);
+  const all = useTutor((s) => s.sessions);
+  // Graph chats ("curator" sessions) live on the Graph screen, not here.
+  const sessions = useMemo(() => sessionsOfKind(all, "tutor"), [all]);
   const listed = useTutor((s) => s.listed);
   const root = useRef<HTMLDivElement>(null);
   const width = useWidth(root);
@@ -48,7 +38,8 @@ export function TutorScreen({ sessionId, onOpenSession, onOpenNote }: Props) {
 
   const noAgent = status !== null && status.activeAgent === null;
   const composing = sessionId === "new" || (sessionId === null && listed && sessions.length === 0);
-  const currentId = composing ? null : (sessionId ?? sessions[0]?.id ?? null);
+  const foreign = sessionId !== null && all.some((s) => s.id === sessionId) && !sessions.some((s) => s.id === sessionId);
+  const currentId = composing ? null : ((foreign ? null : sessionId) ?? sessions[0]?.id ?? null);
   const current = sessions.find((s) => s.id === currentId) ?? null;
   const wide = width === null || width >= MAP_MIN_WIDTH;
   const showList = width === null || width >= LIST_MIN_WIDTH;
@@ -195,7 +186,7 @@ function NewSession({ noAgent, onStarted, onCancel }: { noAgent: boolean; onStar
   const start = async () => {
     if (!canStart) return;
     setStarting(true);
-    const session = await startTutor({ topic: topic.trim() || null, noteIds: picked, targetLevel: Number(target) });
+    const session = await startTutor({ kind: "tutor", topic: topic.trim() || null, noteIds: picked, targetLevel: Number(target) });
     setStarting(false);
     if (session) onStarted(session.id);
   };
@@ -410,8 +401,6 @@ function NoteSearch({ picked, onAdd, onAddLinked }: { picked: string[]; onAdd: (
 
 // ── Conversation ─────────────────────────────────────────────────────────────────────────
 
-const EMPTY: TutorMessage[] = [];
-
 function Conversation({
   id,
   session,
@@ -427,61 +416,15 @@ function Conversation({
   onGone: () => void;
   mapToggle: { open: boolean; toggle: () => void } | null;
 }) {
-  const { graph, loadTutorThread, sendTutor, deleteTutor, attempt } = useApp();
-  const thread = useTutor((s) => s.threads[id]);
-  const draft = useTutor((s) => s.drafts[id]);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const { graph, sendTutor, deleteTutor, attempt } = useApp();
+  const { loaded, loadError, raw, messages, thinking, streaming, activity } = useChatThread(id, session);
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [atBottom, setAtBottom] = useState(true);
-  const scroller = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
-  const stick = useRef(true);
+  const { scroller, onScroll, atBottom, toBottom } = useStickToBottom([messages, streaming, thinking, loaded, session?.status, session?.completed]);
 
-  const loaded = thread?.loaded ?? false;
-  const messages = useMemo(() => visibleMessages(thread?.messages ?? EMPTY), [thread]);
   const links: NoteRef[] = useMemo(() => (graph?.nodes ?? []).map((n) => ({ id: n.id, title: n.title })), [graph]);
-  const thinking = session?.status === "thinking";
-  const streaming = thinking && draft ? draft.text : null;
-
-  useEffect(() => {
-    if (loaded) return;
-    let cancelled = false;
-    setLoadError(null);
-    loadTutorThread(id).catch((e) => !cancelled && setLoadError(errorMessage(e)));
-    return () => {
-      cancelled = true;
-    };
-  }, [id, loaded, loadTutorThread]);
-
-  // Follow the newest text unless the reader has scrolled up to re-read something.
-  useLayoutEffect(() => {
-    const el = scroller.current;
-    if (el && stick.current) el.scrollTop = el.scrollHeight;
-  }, [messages, streaming, thinking, loaded, session?.status, session?.completed]);
-
-  const toBottom = useCallback(() => {
-    stick.current = true;
-    setAtBottom(true);
-    const el = scroller.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, []);
-
-  // Grow the composer with its content, up to a few lines.
-  useLayoutEffect(() => {
-    const el = input.current;
-    if (!el) return;
-    el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 132)}px`;
-  }, [text]);
-
-  // Give the keyboard back to the composer when the tutor has finished.
-  const wasThinking = useRef(false);
-  useEffect(() => {
-    if (wasThinking.current && !thinking) input.current?.focus();
-    wasThinking.current = thinking;
-  }, [thinking]);
 
   const send = useCallback(
     async (body: string) => {
@@ -489,9 +432,9 @@ function Conversation({
       if (!t || thinking || sending || noAgent) return false;
       setSending(true);
       toBottom();
-      const ok = await sendTutor(id, t);
+      const res = await sendTutor(id, t);
       setSending(false);
-      return ok;
+      return res.ok;
     },
     [id, thinking, sending, noAgent, sendTutor, toBottom],
   );
@@ -535,8 +478,8 @@ function Conversation({
   }
 
   const busy = thinking || sending;
-  const retry = needsRetry(session, thread?.messages ?? EMPTY, loaded);
-  const retryWith = retryText(thread?.messages ?? EMPTY);
+  const retry = needsRetry(session, raw, loaded);
+  const retryWith = retryText(raw);
   const pct = Math.round(session.overall * 100);
 
   return (
@@ -569,17 +512,7 @@ function Conversation({
         </div>
       </div>
 
-      <div
-        ref={scroller}
-        onScroll={(e) => {
-          const el = e.currentTarget;
-          const near = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
-          stick.current = near;
-          if (near !== atBottom) setAtBottom(near);
-        }}
-        className="min-h-0 flex-1 overflow-y-auto"
-        data-testid="tutor-scroll"
-      >
+      <div ref={scroller} onScroll={onScroll} className="min-h-0 flex-1 overflow-y-auto" data-testid="tutor-scroll">
         <div className="mx-auto flex w-full max-w-[760px] flex-col gap-5 px-6 pt-6 pb-5">
           {!loaded && !loadError && messages.length === 0 && (
             <span className="flex items-center gap-2 text-muted">
@@ -588,45 +521,20 @@ function Conversation({
           )}
           {loadError && <p className="rounded-md bg-danger-soft px-3 py-2 text-[12.5px] break-words text-danger">The conversation could not be loaded: {loadError}</p>}
 
-          {messages.map((m) => (
-            <MessageView key={m.id} message={m} links={links} onOpenNote={onOpenNote} />
-          ))}
+          <ChatMessages tid="tutor" messages={messages} links={links} onOpenNote={onOpenNote} thinking={thinking} streaming={streaming} thinkingLabel={`${agentName(session.agent)} is thinking…`} activity={activity} />
 
-          {thinking &&
-            (streaming ? (
-              <div className="tutor-prose" data-testid="tutor-draft" data-role="tutor" aria-live="off">
-                <Markdown markdown={streaming} links={links} onOpenNote={onOpenNote} />
-                <span className="animate-pulse-dot -mt-1 block text-accent" aria-hidden="true">
-                  ▍
-                </span>
-              </div>
-            ) : (
-              <div className="flex h-6 items-center gap-2 text-[12.5px] text-muted" data-testid="tutor-thinking" role="status">
-                <span className="flex items-center gap-1" aria-hidden="true">
-                  <span className="think-dot h-1.5 w-1.5 rounded-full bg-accent" />
-                  <span className="think-dot h-1.5 w-1.5 rounded-full bg-accent" />
-                  <span className="think-dot h-1.5 w-1.5 rounded-full bg-accent" />
-                </span>
-                {agentName(session.agent)} is thinking…
-              </div>
-            ))}
-
-          {retry && session.status === "failed" && (
-            <div className="flex flex-col items-start gap-2 rounded-lg border border-line bg-danger-soft px-3.5 py-3" role="alert" data-testid="tutor-error">
-              <p className="text-[13px] font-medium text-fg">The tutor could not reply</p>
-              <p className="text-[12.5px] leading-relaxed break-words text-danger">{session.error ?? "The agent stopped without an answer."}</p>
-              <Button size="sm" icon={<RotateCcw className="h-3 w-3" />} onClick={() => void send(retryWith)} disabled={busy || noAgent} data-testid="tutor-retry">
-                {retryWith === BEGIN_TEXT ? "Retry: begin the session" : "Retry"}
-              </Button>
-            </div>
-          )}
-          {retry && session.status !== "failed" && (
-            <div className="flex flex-wrap items-center gap-2.5 text-[12.5px] text-muted" data-testid="tutor-stopped">
-              <span>{messages.length === 0 ? "The session has not started." : "The reply was stopped."}</span>
-              <Button size="sm" icon={<RotateCcw className="h-3 w-3" />} onClick={() => void send(retryWith)} disabled={busy || noAgent} data-testid="tutor-resume">
-                {retryWith === BEGIN_TEXT ? "Begin the session" : "Ask again"}
-              </Button>
-            </div>
+          {retry && (
+            <ChatRetry
+              tid="tutor"
+              failed={session.status === "failed"}
+              error={session.error}
+              failedTitle="The tutor could not reply"
+              stoppedText={messages.length === 0 ? "The session has not started." : "The reply was stopped."}
+              retryLabel={retryWith === BEGIN_TEXT ? "Retry: begin the session" : "Retry"}
+              resumeLabel={retryWith === BEGIN_TEXT ? "Begin the session" : "Ask again"}
+              onRetry={() => void send(retryWith)}
+              disabled={busy || noAgent}
+            />
           )}
 
           {session.completed && !thinking && (
@@ -641,16 +549,7 @@ function Conversation({
         </div>
       </div>
 
-      {!atBottom && (
-        <button
-          type="button"
-          onClick={toBottom}
-          className="absolute bottom-[7.5rem] left-1/2 z-10 inline-flex h-7 -translate-x-1/2 items-center gap-1.5 rounded-full border border-line-strong bg-surface px-3 text-[12px] font-medium text-fg shadow-pop hover:bg-hover"
-          data-testid="tutor-jump"
-        >
-          <ArrowDown className="h-3 w-3" /> Latest
-        </button>
-      )}
+      {!atBottom && <JumpToLatest tid="tutor" onClick={toBottom} className="bottom-[7.5rem]" />}
 
       <div className="shrink-0 border-t border-line bg-bg px-6 pt-2.5 pb-3">
         <div className="mx-auto w-full max-w-[760px]">
@@ -668,52 +567,21 @@ function Conversation({
               </button>
             ))}
           </div>
-          <div className={cx("flex items-end gap-2 rounded-lg border bg-surface py-1.5 pr-1.5 pl-3 transition-colors focus-within:border-accent", thinking ? "border-line" : "border-line-strong")}>
-            <textarea
-              ref={input}
-              rows={1}
-              value={text}
-              onChange={(e) => setText(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                  e.preventDefault();
-                  void submit();
-                }
-              }}
-              disabled={thinking || noAgent}
-              placeholder={noAgent ? "Install Claude Code or Codex to continue" : thinking ? "The tutor is replying…" : session.completed ? "Ask for a practice question…" : "Your answer…"}
-              aria-label="Your message"
-              data-testid="tutor-input"
-              className="no-ring max-h-[132px] min-h-[24px] min-w-0 flex-1 resize-none self-center bg-transparent text-[14px] leading-[1.5] outline-none placeholder:text-faint disabled:opacity-60"
-            />
-            {thinking ? (
-              <Button variant="danger" icon={<Square className="h-3 w-3" fill="currentColor" />} onClick={stop} data-testid="tutor-stop">
-                Stop
-              </Button>
-            ) : (
-              <Button variant="primary" icon={sending ? <Spinner /> : <ArrowUp className="h-3.5 w-3.5" />} onClick={() => void submit()} disabled={!text.trim() || sending || noAgent} data-testid="tutor-send">
-                Send
-              </Button>
-            )}
-          </div>
+          <ChatComposer
+            tid="tutor"
+            text={text}
+            onChange={setText}
+            onSubmit={() => void submit()}
+            onStop={stop}
+            thinking={thinking}
+            sending={sending}
+            disabled={noAgent}
+            inputRef={input}
+            placeholder={noAgent ? "Install Claude Code or Codex to continue" : thinking ? "The tutor is replying…" : session.completed ? "Ask for a practice question…" : "Your answer…"}
+          />
           <p className="mt-1.5 text-[11.5px] text-faint">Enter to send · Shift+Enter for a new line</p>
         </div>
       </div>
     </section>
   );
 }
-
-const MessageView = memo(function MessageView({ message: m, links, onOpenNote }: { message: TutorMessage; links: readonly NoteRef[]; onOpenNote: (id: string) => void }) {
-  if (m.role === "user") {
-    return (
-      <div className="flex justify-end" data-message={m.id} data-role="user">
-        <p className="max-w-[82%] rounded-xl rounded-br-sm bg-raised px-3.5 py-2 text-[14px] leading-[1.55] break-words whitespace-pre-wrap text-fg">{m.text}</p>
-      </div>
-    );
-  }
-  return (
-    <div className="tutor-prose" data-message={m.id} data-role="tutor">
-      <Markdown markdown={m.text} links={links} onOpenNote={onOpenNote} />
-    </div>
-  );
-});

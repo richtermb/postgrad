@@ -1,6 +1,8 @@
-import { Camera, Maximize2, Minus, MousePointer2, Plus, Search, X } from "lucide-react";
+import { Camera, Maximize2, Minus, MousePointer2, Plus, Search, Sparkles, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import ForceGraph2D, { type ForceGraphMethods } from "react-force-graph-2d";
+import { useWidth } from "../components/Chat";
+import { GraphChat } from "../components/GraphChat";
 import { KindIcon } from "../components/NotePanel";
 import { ScreenRecordingBanner } from "../components/ScreenRecordingFix";
 import { Button, IconButton, Kbd, cx } from "../components/ui";
@@ -21,6 +23,7 @@ import {
   type SimLink,
   type SimNode,
 } from "../lib/graph";
+import { contextNotes, pruneSelected, toggleSelected } from "../lib/curator";
 import { plural } from "../lib/format";
 import { useApp } from "../lib/store";
 import { graphPalettes, type Theme } from "../lib/theme";
@@ -41,16 +44,38 @@ type Props = {
   onCloseNote: () => void;
   onCapture: () => void;
   capturing: boolean;
+  /** The graph chat: whether its panel is open, and which chat it shows (null = a new one). */
+  chat: GraphChatState;
+  onChat: (next: GraphChatState) => void;
 };
+
+export type GraphChatState = { open: boolean; id: string | null };
+
+/** Below this width of the screen the chat is drawn over the graph instead of beside it. */
+const CHAT_DOCK_MIN_WIDTH = 760;
+const mac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
+const CHAT_SHORTCUT = mac ? "⌘J" : "Ctrl+J";
 
 type FG = ForceGraphMethods<SimNode, SimLink>;
 
 const LABEL_FONT = `-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif`;
 
-export function GraphScreen({ selectedId, theme, onOpenNote, onCloseNote, onCapture, capturing }: Props) {
+export function GraphScreen({ selectedId, theme, onOpenNote, onCloseNote, onCapture, capturing, chat, onChat }: Props) {
   const { graph, status, settings } = useApp();
   const [filters, setFilters] = useState<GraphFilters>(defaultFilters);
-  const [hoverId, setHoverId] = useState<string | null>(null);
+  // The canvas keeps reporting the node under the pointer's last position on it, even after
+  // the pointer has left for a toolbar or the note panel, so hover counts only while it is inside.
+  const [rawHoverId, setHoverId] = useState<string | null>(null);
+  const [pointerInside, setPointerInside] = useState(false);
+  const hoverId = pointerInside ? rawHoverId : null;
+  /** Nodes picked with shift-click, in the order they were picked. */
+  const [picked, setPicked] = useState<readonly string[]>([]);
+  /** The open note, if the user took it out of the chat's context. */
+  const [dismissedOpen, setDismissedOpen] = useState<string | null>(null);
+  /** True once the first layout has come to rest. Later changes to the graph only nudge it. */
+  const [settled, setSettled] = useState(false);
+  const root = useRef<HTMLDivElement>(null);
+  const rootWidth = useWidth(root);
   const [size, setSize] = useState<{ w: number; h: number } | null>(null);
   const wrap = useRef<HTMLDivElement>(null);
   const fg = useRef<FG | undefined>(undefined);
@@ -64,8 +89,13 @@ export function GraphScreen({ selectedId, theme, onOpenNote, onCloseNote, onCapt
     if (!filtered) return { nodes: [], links: [] };
     const d = toSimData(filtered, known.current.size ? { nodes: [...known.current.values()], links: [] } : null);
     for (const n of d.nodes) known.current.set(n.id, n);
+    // Notes that left the vault (merged, deleted) are forgotten; ones only filtered out keep their place.
+    if (graph) {
+      const alive = new Set(graph.nodes.map((n) => n.id));
+      for (const id of known.current.keys()) if (!alive.has(id)) known.current.delete(id);
+    }
     return d;
-  }, [filtered]);
+  }, [filtered, graph]);
   const adjacency = useMemo(() => buildAdjacency(filtered?.edges ?? []), [filtered]);
   const maxDegree = useMemo(() => data.nodes.reduce((m, n) => Math.max(m, n.degree), 0), [data]);
   const tags = useMemo(() => tagCounts(graph?.nodes ?? []), [graph]);
@@ -78,6 +108,38 @@ export function GraphScreen({ selectedId, theme, onOpenNote, onCloseNote, onCapt
     }
     return c;
   }, [graph]);
+
+  // A selected note that was merged away or deleted is no longer selected.
+  useEffect(() => {
+    if (graph) setPicked((p) => pruneSelected(p, graph.nodes));
+  }, [graph]);
+  useEffect(() => setDismissedOpen(null), [selectedId]);
+
+  const pickedSet = useMemo(() => new Set(picked), [picked]);
+  const context = useMemo(() => contextNotes(selectedId, picked, graph?.nodes ?? [], dismissedOpen), [selectedId, picked, graph, dismissedOpen]);
+  const removeContext = useCallback(
+    (id: string) => {
+      setPicked((p) => p.filter((x) => x !== id));
+      if (id === selectedId) setDismissedOpen(id);
+    },
+    [selectedId],
+  );
+
+  const chatRef = useRef(chat);
+  chatRef.current = chat;
+  const toggleChat = useCallback(() => onChat({ ...chatRef.current, open: !chatRef.current.open }), [onChat]);
+  const setChatId = useCallback((id: string | null) => onChat({ ...chatRef.current, id }), [onChat]);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "j") {
+        e.preventDefault();
+        toggleChat();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [toggleChat]);
+  const chatOverlay = rootWidth !== null && rootWidth < CHAT_DOCK_MIN_WIDTH;
 
   // Track the container size; the canvas needs explicit pixel dimensions.
   useEffect(() => {
@@ -205,6 +267,18 @@ export function GraphScreen({ selectedId, theme, onOpenNote, onCloseNote, onCapt
         ctx.strokeStyle = palette.due;
         ctx.stroke();
       }
+      if (pickedSet.has(n.id)) {
+        // Shift-clicked for the graph chat: a soft disc and a solid ring, outside every other ring.
+        const at = rings.outer + Math.max(2.2, 3.2 / scale);
+        ctx.globalAlpha = 1;
+        ctx.beginPath();
+        ctx.arc(n.x, n.y, at, 0, Math.PI * 2);
+        ctx.fillStyle = palette.pickedSoft;
+        ctx.fill();
+        ctx.lineWidth = Math.max(1, 2 / scale);
+        ctx.strokeStyle = palette.picked;
+        ctx.stroke();
+      }
       if (rings.selection !== null) {
         ctx.globalAlpha = 1;
         ctx.beginPath();
@@ -215,7 +289,7 @@ export function GraphScreen({ selectedId, theme, onOpenNote, onCloseNote, onCapt
       }
       ctx.globalAlpha = 1;
     },
-    [focusSet, palette, selectedId],
+    [focusSet, palette, selectedId, pickedSet],
   );
 
   const paintPointer = useCallback((n: SimNode, color: string, ctx: CanvasRenderingContext2D) => {
@@ -239,7 +313,7 @@ export function GraphScreen({ selectedId, theme, onOpenNote, onCloseNote, onCapt
       ctx.fillStyle = palette.label;
       // Most important first: hovered, selected, highlighted neighbours, then hubs. A label is
       // skipped when it would collide with one already placed, so text never overlaps.
-      const rank = (n: SimNode) => (n.id === hoverId ? 4e6 : n.id === selectedId ? 3e6 : focusSet?.has(n.id) ? 2e6 : 0) + n.degree;
+      const rank = (n: SimNode) => (n.id === hoverId ? 4e6 : n.id === selectedId || pickedSet.has(n.id) ? 3e6 : focusSet?.has(n.id) ? 2e6 : 0) + n.degree;
       const ordered = [...data.nodes].sort((a, b) => rank(b) - rank(a));
       const placed: [number, number, number, number][] = [];
       const pad = 2 / scale;
@@ -251,14 +325,15 @@ export function GraphScreen({ selectedId, theme, onOpenNote, onCloseNote, onCapt
       }
       for (const n of ordered) {
         if (n.x === undefined || n.y === undefined) continue;
-        const forced = n.id === hoverId || n.id === selectedId;
+        const isPicked = pickedSet.has(n.id);
+        const forced = n.id === hoverId || n.id === selectedId || isPicked;
         let alpha: number;
-        if (focusSet) alpha = focusSet.has(n.id) ? 1 : 0;
+        if (focusSet) alpha = focusSet.has(n.id) || isPicked ? 1 : 0;
         else if (forced) alpha = 1;
         else alpha = labelOpacity(scale, n.degree, maxDegree);
         if (alpha < 0.04) continue;
         const text = n.title.length > 34 ? n.title.slice(0, 33).trimEnd() + "…" : n.title;
-        const y = n.y + nodeRings(n, scale, n.id === selectedId).outer + 3 / Math.max(1, scale) + 1.5 / scale;
+        const y = n.y + nodeRings(n, scale, n.id === selectedId).outer + (isPicked ? Math.max(2.2, 3.2 / scale) : 0) + 3 / Math.max(1, scale) + 1.5 / scale;
         const half = ctx.measureText(text).width / 2 + pad;
         const box: [number, number, number, number] = [n.x - half, y - pad, n.x + half, y + px * 1.15 + pad];
         if (!forced && placed.some((b) => box[0] < b[2] && box[2] > b[0] && box[1] < b[3] && box[3] > b[1])) continue;
@@ -269,7 +344,7 @@ export function GraphScreen({ selectedId, theme, onOpenNote, onCloseNote, onCapt
       }
       ctx.globalAlpha = 1;
     },
-    [data, focusSet, hoverId, maxDegree, palette, selectedId],
+    [data, focusSet, hoverId, maxDegree, palette, selectedId, pickedSet],
   );
 
   const linkColor = useCallback(
@@ -291,10 +366,23 @@ export function GraphScreen({ selectedId, theme, onOpenNote, onCloseNote, onCapt
   const hovered = hoverId ? known.current.get(hoverId) : null;
 
   return (
-    <div className="flex h-full min-w-0 flex-1 flex-col bg-bg" data-testid="graph-screen">
+    <div ref={root} className="flex h-full min-w-0 flex-1 flex-col bg-bg" data-testid="graph-screen">
       <ScreenRecordingBanner />
-      <div className="relative min-h-0 flex-1 overflow-hidden">
-      <div ref={wrap} className={cx("absolute inset-0", hoverId && "cursor-pointer")} data-testid="graph-canvas">
+      <div className="relative flex min-h-0 flex-1">
+      {chat.open && (
+        <GraphChat
+          chatId={chat.id}
+          onChatId={setChatId}
+          onClose={toggleChat}
+          context={context}
+          onRemoveContext={removeContext}
+          onOpenNote={onOpenNote}
+          overlay={chatOverlay}
+          shortcut={CHAT_SHORTCUT}
+        />
+      )}
+      <div className="relative min-h-0 min-w-0 flex-1 overflow-hidden" data-testid="graph-area">
+      <div ref={wrap} className={cx("absolute inset-0", hoverId && "cursor-pointer")} data-testid="graph-canvas" onMouseEnter={() => setPointerInside(true)} onMouseMove={() => !pointerInside && setPointerInside(true)} onMouseLeave={() => setPointerInside(false)}>
         {hasGraph && size && (
           <ForceGraph2D<SimNode, SimLink>
             ref={fg}
@@ -309,11 +397,15 @@ export function GraphScreen({ selectedId, theme, onOpenNote, onCloseNote, onCapt
             linkColor={linkColor}
             linkWidth={linkWidth}
             onNodeHover={(n) => setHoverId(n ? n.id : null)}
-            onNodeClick={(n) => onOpenNote(n.id)}
+            onNodeClick={(n, e) => (e.shiftKey ? setPicked((p) => toggleSelected(p, n.id)) : onOpenNote(n.id))}
             onBackgroundClick={() => selectedId && onCloseNote()}
-            warmupTicks={120}
-            cooldownTime={6000}
-            d3AlphaDecay={0.028}
+            // The first layout runs to rest. After that a change to the vault (a merge, a delete, a
+            // new note) must not re-shuffle a graph the user has found their way around: the
+            // simulation cools quickly, so only the neighbourhood of the change moves.
+            onEngineStop={() => setSettled(true)}
+            warmupTicks={settled ? 0 : 120}
+            cooldownTime={settled ? 1800 : 6000}
+            d3AlphaDecay={settled ? 0.16 : 0.028}
             d3VelocityDecay={0.32}
             minZoom={0.25}
             maxZoom={8}
@@ -324,6 +416,21 @@ export function GraphScreen({ selectedId, theme, onOpenNote, onCloseNote, onCapt
       {!empty && graph && (
         <>
           <div className="pointer-events-none absolute inset-x-3 top-3 flex flex-wrap items-start gap-2">
+            <button
+              type="button"
+              onClick={toggleChat}
+              aria-pressed={chat.open}
+              title={`Ask the agent to merge, delete, retitle or link notes (${CHAT_SHORTCUT})`}
+              data-testid="graph-chat-toggle"
+              className={cx(
+                "pointer-events-auto flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-[13px] font-medium shadow-[0_1px_2px_rgb(0_0_0/0.08)] transition-colors",
+                chat.open ? "border-accent bg-accent-soft text-accent" : "border-line bg-surface text-fg hover:bg-hover",
+              )}
+            >
+              <Sparkles className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+              Graph chat
+              <Kbd>{CHAT_SHORTCUT}</Kbd>
+            </button>
             <GraphSearch onPick={onOpenNote} />
             <div className="pointer-events-auto flex h-8 items-center gap-0.5 rounded-lg border border-line bg-surface px-1 shadow-[0_1px_2px_rgb(0_0_0/0.08)]" role="group" aria-label="Filters">
               <FilterToggle
@@ -333,13 +440,16 @@ export function GraphScreen({ selectedId, theme, onOpenNote, onCloseNote, onCapt
                 label="Concepts"
                 count={counts.concept}
               />
-              <FilterToggle
-                active={filters.kinds.source}
-                onClick={() => setFilters((f) => ({ ...f, kinds: { ...f.kinds, source: !f.kinds.source } }))}
-                dot={palette.source}
-                label="Sources"
-                count={counts.source}
-              />
+              {/* Only vaults from before provenance moved onto the notes have "source" notes. */}
+              {counts.source > 0 && (
+                <FilterToggle
+                  active={filters.kinds.source}
+                  onClick={() => setFilters((f) => ({ ...f, kinds: { ...f.kinds, source: !f.kinds.source } }))}
+                  dot={palette.source}
+                  label="Sources"
+                  count={counts.source}
+                />
+              )}
               {counts.other > 0 && (
                 <FilterToggle
                   active={filters.kinds.other}
@@ -372,6 +482,20 @@ export function GraphScreen({ selectedId, theme, onOpenNote, onCloseNote, onCapt
                 </IconButton>
               )}
             </div>
+            {picked.length > 0 && (
+              <div className="pointer-events-auto flex h-8 items-center gap-1 rounded-lg border bg-surface pr-1 pl-2.5 text-[12px] shadow-[0_1px_2px_rgb(0_0_0/0.08)]" style={{ borderColor: palette.picked }} data-testid="selection-bar">
+                <span className="h-2 w-2 shrink-0 rounded-full" style={{ boxShadow: `inset 0 0 0 1.5px ${palette.picked}`, background: palette.pickedSoft }} aria-hidden="true" />
+                <span className="font-medium text-fg tabular-nums">{plural(picked.length, "note")} selected</span>
+                {!chat.open && (
+                  <button type="button" onClick={toggleChat} className="ml-1 h-6 rounded-md px-1.5 font-medium text-accent hover:bg-accent-soft" data-testid="selection-ask">
+                    Ask the agent
+                  </button>
+                )}
+                <IconButton label="Clear selection" className="h-6 w-6" onClick={() => setPicked([])} data-testid="selection-clear">
+                  <X className="h-3.5 w-3.5" />
+                </IconButton>
+              </div>
+            )}
           </div>
 
           <div className="pointer-events-none absolute bottom-3 left-3 flex max-w-[calc(100%-9rem)] items-center gap-3 truncate rounded-md bg-bg/80 px-2 py-1 text-[11.5px] text-muted">
@@ -387,7 +511,7 @@ export function GraphScreen({ selectedId, theme, onOpenNote, onCloseNote, onCapt
                 </span>
               </span>
             ) : (
-              <span data-testid="graph-summary">
+              <span data-testid="graph-summary" title="Click a note to open it. Shift-click notes to select several for the graph chat.">
                 {plural(data.nodes.length, "note")} · {plural(data.links.length, "link")}
                 {filtersActive(filters) && ` (of ${graph.nodes.length})`}
               </span>
@@ -460,6 +584,7 @@ export function GraphScreen({ selectedId, theme, onOpenNote, onCloseNote, onCapt
           </div>
         </div>
       )}
+      </div>
       </div>
     </div>
   );

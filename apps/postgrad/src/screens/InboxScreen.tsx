@@ -1,13 +1,15 @@
 import { Camera, FileText, Globe, Play, RotateCcw, Square, Trash2 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { NoAgentNotice } from "../components/NoAgentNotice";
 import { ScreenRecordingBanner } from "../components/ScreenRecordingFix";
 import { Button, IconButton, Pill, SectionLabel, Spinner, cx } from "../components/ui";
 import { api } from "../lib/api";
-import { clockTime, duration, fileName, hostOf, plural, relativeTime } from "../lib/format";
+import { KindIcon } from "../components/NotePanel";
+import { captureMeta, captureNotes, captureTitle } from "../lib/captures";
+import { clockTime, duration, plural, relativeTime } from "../lib/format";
 import { hasLog, setLog, useRunLog } from "../lib/logs";
 import { useApp } from "../lib/store";
-import type { AgentRun, Capture, CaptureStatus } from "../lib/types";
+import type { AgentRun, Capture, CaptureStatus, GraphNode } from "../lib/types";
 
 const statusTone: Record<CaptureStatus, "neutral" | "accent" | "ok" | "danger"> = {
   pending: "neutral",
@@ -21,8 +23,19 @@ export function agentName(a: "claude" | "codex"): string {
   return a === "claude" ? "Claude Code" : "Codex";
 }
 
-export function InboxScreen({ onCapture, capturing }: { onCapture: () => void; capturing: boolean }) {
-  const { captures, runs, status, attempt, refreshCaptures } = useApp();
+type Props = {
+  onCapture: () => void;
+  capturing: boolean;
+  /** Open a note a capture produced. */
+  onOpenNote: (id: string) => void;
+  /** A capture to bring into view and mark (arriving from a note's sources). */
+  focusCaptureId: string | null;
+};
+
+const NO_NODES: GraphNode[] = [];
+
+export function InboxScreen({ onCapture, capturing, onOpenNote, focusCaptureId }: Props) {
+  const { captures, runs, status, attempt, refreshCaptures, graph } = useApp();
   const [selectedRun, setSelectedRun] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
 
@@ -92,7 +105,7 @@ export function InboxScreen({ onCapture, capturing }: { onCapture: () => void; c
           ) : (
             <ul className="divide-y divide-line">
               {captures.map((c) => (
-                <CaptureRow key={c.id} capture={c} onRetry={retry} onDelete={remove} />
+                <CaptureRow key={c.id} capture={c} nodes={graph?.nodes ?? NO_NODES} focused={c.id === focusCaptureId} onRetry={retry} onDelete={remove} onOpenNote={onOpenNote} />
               ))}
             </ul>
           )}
@@ -141,13 +154,34 @@ export function InboxScreen({ onCapture, capturing }: { onCapture: () => void; c
   );
 }
 
-function CaptureRow({ capture: c, onRetry, onDelete }: { capture: Capture; onRetry: (c: Capture) => void; onDelete: (c: Capture) => void }) {
+function CaptureRow({
+  capture: c,
+  nodes,
+  focused,
+  onRetry,
+  onDelete,
+  onOpenNote,
+}: {
+  capture: Capture;
+  nodes: readonly GraphNode[];
+  focused: boolean;
+  onRetry: (c: Capture) => void;
+  onDelete: (c: Capture) => void;
+  onOpenNote: (id: string) => void;
+}) {
   const src = api.screenshotSrc(c);
   const [broken, setBroken] = useState(false);
-  const host = hostOf(c.url);
-  const doc = fileName(c.documentPath);
+  const row = useRef<HTMLLIElement>(null);
+  const title = captureTitle(c);
+  const meta = captureMeta(c);
+  const notes = useMemo(() => captureNotes(c, nodes), [c, nodes]);
+
+  useEffect(() => {
+    if (focused) row.current?.scrollIntoView({ block: "center" });
+  }, [focused]);
+
   return (
-    <li className="group flex items-start gap-3.5 px-5 py-3" data-capture={c.id} data-status={c.status}>
+    <li ref={row} className={cx("group flex items-start gap-3.5 px-5 py-3", focused && "bg-accent-soft")} data-capture={c.id} data-status={c.status} data-focused={focused || undefined} data-untitled={title.placeholder || undefined}>
       <div className="h-[60px] w-24 shrink-0 overflow-hidden rounded-md border border-line bg-raised">
         {src && !broken ? (
           <img src={src} alt="" loading="lazy" onError={() => setBroken(true)} className="h-full w-full object-cover object-top" />
@@ -159,8 +193,8 @@ function CaptureRow({ capture: c, onRetry, onDelete }: { capture: Capture; onRet
       </div>
       <div className="min-w-0 flex-1">
         <div className="flex items-start gap-3">
-          <p className="min-w-0 flex-1 truncate text-[13.5px] font-medium text-fg" title={c.title}>
-            {c.title || "Untitled capture"}
+          <p className={cx("min-w-0 flex-1 truncate text-[13.5px]", title.placeholder ? "text-faint italic" : "font-medium text-fg")} title={title.placeholder ? undefined : title.text} data-testid="capture-title">
+            {title.text}
           </p>
           <IconButton
             label="Delete capture"
@@ -176,31 +210,40 @@ function CaptureRow({ capture: c, onRetry, onDelete }: { capture: Capture; onRet
             {statusLabel[c.status]}
           </Pill>
         </div>
-        <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[12px] text-muted">
-          <span className="shrink-0">{c.app}</span>
-          {host && (
-            <>
-              <span className="text-faint">·</span>
-              <Globe className="h-3 w-3 shrink-0 text-faint" aria-hidden="true" />
-              <span className="truncate" title={c.url ?? undefined}>
-                {host}
+        {/* Only the parts that have something to say, so a missing app or URL leaves no stray separator. */}
+        <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[12px] text-muted" data-testid="capture-meta">
+          {meta.map((part, i) => (
+            <Fragment key={part.kind}>
+              {i > 0 && (
+                <span className="text-faint" aria-hidden="true">
+                  ·
+                </span>
+              )}
+              {part.kind === "host" && <Globe className="h-3 w-3 shrink-0 text-faint" aria-hidden="true" />}
+              {part.kind === "document" && <FileText className="h-3 w-3 shrink-0 text-faint" aria-hidden="true" />}
+              <span className={part.kind === "host" || part.kind === "document" ? "truncate" : "shrink-0"} title={part.kind === "time" ? clockTime(c.capturedAt) : part.title}>
+                {part.text}
               </span>
-            </>
-          )}
-          {!host && doc && (
-            <>
-              <span className="text-faint">·</span>
-              <FileText className="h-3 w-3 shrink-0 text-faint" aria-hidden="true" />
-              <span className="truncate" title={c.documentPath ?? undefined}>
-                {doc}
-              </span>
-            </>
-          )}
-          <span className="text-faint">·</span>
-          <span className="shrink-0" title={clockTime(c.capturedAt)}>
-            {relativeTime(c.capturedAt)}
-          </span>
+            </Fragment>
+          ))}
         </div>
+        {notes.length > 0 && (
+          <div className="mt-1.5 flex flex-wrap gap-1.5" data-testid="capture-notes" aria-label="Notes written from this capture">
+            {notes.map((n) => (
+              <button
+                key={n.id}
+                type="button"
+                onClick={() => onOpenNote(n.id)}
+                title={`Open ${n.title}`}
+                data-capture-note={n.id}
+                className="inline-flex h-5.5 max-w-full items-center gap-1 rounded-md border border-line bg-raised px-1.5 text-[12px] text-fg transition-colors hover:border-line-strong hover:bg-hover"
+              >
+                <KindIcon kind={n.id.startsWith("sources/") ? "source" : "concept"} className="h-3 w-3" />
+                <span className="truncate">{n.title}</span>
+              </button>
+            ))}
+          </div>
+        )}
         {c.status === "failed" && c.error && (
           <p className="mt-1.5 line-clamp-2 text-[12px] leading-snug break-words text-danger" title={c.error} data-testid="capture-error">
             {c.error}

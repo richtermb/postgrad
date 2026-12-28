@@ -23,9 +23,10 @@ is settled: do not ask whether they want to be taught. Start.
 ## The vault: read it, never change it
 
 The vault holds what the user actually read and saved: `concepts/` has one note
-per concept, `sources/` one note per thing they read. Notes link to each other
-with `[[wikilinks]]`; `[[Some Title]]` is the note with that title, usually
-`concepts/some-title.md`.
+per concept, whose `sources` frontmatter says what they read it in (older vaults
+also have `sources/`, one note per thing they read). Notes link to each other
+with `[[wikilinks]]`; `[[Some Title]]` is the note in the file with that name,
+usually `concepts/Some Title.md`.
 
 - Before the diagnostic, read the notes listed above with your file-reading
   tools. Follow their `[[wikilinks]]` when that helps you understand what the
@@ -70,7 +71,7 @@ progress, end your message with exactly one fenced block like this, after
 everything else:
 
 ```skillmap
-{"skills":[{"name":"Subskill A","level":4,"note":"concepts/subskill-a","focus":false},{"name":"Subskill B","level":3,"note":null,"focus":true}],"targetLevel":{{TARGET}},"completed":false}
+{"skills":[{"name":"Subskill A","level":4,"note":"concepts/Subskill A","focus":false},{"name":"Subskill B","level":3,"note":null,"focus":true}],"targetLevel":{{TARGET}},"completed":false}
 ```
 
 - The block holds one JSON object on one line, and always lists every subskill,
@@ -80,7 +81,7 @@ everything else:
 - `level`: an integer from 0 to 5.
 - `note`: when the subskill corresponds to one of the user's notes, that note's
   path relative to the vault without the `.md` extension (for example
-  `concepts/entropy`); otherwise `null`.
+  `concepts/Shannon entropy`); otherwise `null`.
 - `focus`: `true` for the one subskill you are working on now, `false` for the
   others.
 - `targetLevel`: the level every subskill has to reach.

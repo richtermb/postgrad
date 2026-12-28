@@ -9,7 +9,7 @@ import { useRoute, type Screen } from "./lib/router";
 import { AppProvider, useApp } from "./lib/store";
 import { useTheme, type ThemePref } from "./lib/theme";
 import { teachNoteIds } from "./lib/tutor";
-import { GraphScreen } from "./screens/GraphScreen";
+import { GraphScreen, type GraphChatState } from "./screens/GraphScreen";
 import { InboxScreen } from "./screens/InboxScreen";
 import { ReviewScreen } from "./screens/ReviewScreen";
 import { SettingsScreen } from "./screens/SettingsScreen";
@@ -33,6 +33,8 @@ function Shell({ route, go }: ReturnType<typeof useRoute>) {
   const { pref, theme, setPref } = useTheme();
   const [trail, setTrail] = useState<string[]>([]);
   const [capturing, setCapturing] = useState(false);
+  // Kept here so that the graph chat is still open, on the same conversation, after a visit to another screen.
+  const [graphChat, setGraphChat] = useState<GraphChatState>({ open: false, id: null });
   const { screen, noteId } = route;
   const sessionId = route.sessionId ?? null;
 
@@ -73,10 +75,26 @@ function Shell({ route, go }: ReturnType<typeof useRoute>) {
     [go],
   );
 
+  const openCapture = useCallback(
+    (id: string) => {
+      setTrail([]);
+      go({ screen: "inbox", noteId: null, captureId: id });
+    },
+    [go],
+  );
+
+  const openNoteInGraph = useCallback(
+    (id: string) => {
+      setTrail([]);
+      go({ screen: "graph", noteId: id });
+    },
+    [go],
+  );
+
   const { attempt, startTutor, graph } = app;
   const teach = useCallback(
     async (id: string) => {
-      const session = await startTutor({ topic: null, noteIds: teachNoteIds(graph, id), targetLevel: null });
+      const session = await startTutor({ kind: "tutor", topic: null, noteIds: teachNoteIds(graph, id), targetLevel: null });
       if (session) openSession(session.id);
     },
     [startTutor, graph, openSession],
@@ -143,12 +161,12 @@ function Shell({ route, go }: ReturnType<typeof useRoute>) {
           </div>
         ) : (
           <>
-            {screen === "graph" && <GraphScreen selectedId={noteId} theme={theme} onOpenNote={openNote} onCloseNote={closeNote} onCapture={() => void capture()} capturing={capturing} />}
+            {screen === "graph" && <GraphScreen selectedId={noteId} theme={theme} onOpenNote={openNote} onCloseNote={closeNote} onCapture={() => void capture()} capturing={capturing} chat={graphChat} onChat={setGraphChat} />}
             {screen === "review" && <ReviewScreen onOpenNote={openNote} onGoToGraph={() => navigate("graph")} />}
             {screen === "tutor" && <TutorScreen sessionId={sessionId} onOpenSession={openSession} onOpenNote={openNote} />}
-            {screen === "inbox" && <InboxScreen onCapture={() => void capture()} capturing={capturing} />}
+            {screen === "inbox" && <InboxScreen onCapture={() => void capture()} capturing={capturing} onOpenNote={openNoteInGraph} focusCaptureId={route.captureId ?? null} />}
             {screen === "settings" && <SettingsScreen onGoToInbox={() => navigate("inbox")} />}
-            {noteId && <NotePanel noteId={noteId} onOpenNote={openNote} onClose={closeNote} canGoBack={trail.length > 0} onBack={back} onTeach={teach} />}
+            {noteId && <NotePanel noteId={noteId} onOpenNote={openNote} onClose={closeNote} canGoBack={trail.length > 0} onBack={back} onTeach={teach} onOpenCapture={openCapture} />}
           </>
         )}
       </main>

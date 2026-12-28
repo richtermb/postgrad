@@ -1,3 +1,4 @@
+import { ACTIVITY_LINES, sessionKind } from "./curator";
 import { buildAdjacency } from "./graph";
 import type { Graph, TutorMessage, TutorSession, TutorSkill } from "./types";
 
@@ -82,6 +83,8 @@ export type TutorState = {
   changes: Record<string, Record<string, LevelChange>>;
   /** Per session, the id of a message whose generation was abandoned; late deltas for it are dropped. */
   abandoned: Record<string, string>;
+  /** Per session, the latest few progress lines of the turn in flight (`tutor:activity`). */
+  activity: Record<string, string[]>;
   seq: number;
 };
 
@@ -91,9 +94,10 @@ export type TutorAction =
   | { type: "thread"; session: TutorSession; messages: TutorMessage[] }
   | { type: "delta"; sessionId: string; messageId: string; text: string }
   | { type: "message"; sessionId: string; message: TutorMessage }
+  | { type: "activity"; sessionId: string; line: string }
   | { type: "deleted"; id: string };
 
-export const emptyTutorState: TutorState = { sessions: [], listed: false, threads: {}, drafts: {}, changes: {}, abandoned: {}, seq: 0 };
+export const emptyTutorState: TutorState = { sessions: [], listed: false, threads: {}, drafts: {}, changes: {}, abandoned: {}, activity: {}, seq: 0 };
 
 function sortSessions(list: TutorSession[]): TutorSession[] {
   return list.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt) || Date.parse(b.createdAt) - Date.parse(a.createdAt));
@@ -105,9 +109,11 @@ function without<T>(rec: Record<string, T>, key: string): Record<string, T> {
   return rest;
 }
 
-function upsertSession(state: TutorState, session: TutorSession): TutorState {
+function upsertSession(state: TutorState, incoming: TutorSession): TutorState {
+  // Sessions saved before the graph chat existed have no kind: they are tutor sessions.
+  const session: TutorSession = incoming.kind === sessionKind(incoming) ? incoming : { ...incoming, kind: sessionKind(incoming) };
   const prev = state.sessions.find((s) => s.id === session.id);
-  let { changes, seq, drafts, abandoned } = state;
+  let { changes, seq, drafts, abandoned, activity } = state;
   if (prev) {
     const before = new Map(prev.skills.map((k) => [k.name, k.level]));
     let mine = changes[session.id];
@@ -124,8 +130,9 @@ function upsertSession(state: TutorState, session: TutorSession): TutorState {
     drafts = without(drafts, session.id);
     abandoned = { ...abandoned, [session.id]: draft.messageId };
   }
+  if (session.status !== "thinking") activity = without(activity, session.id);
   const sessions = sortSessions([session, ...state.sessions.filter((s) => s.id !== session.id)]);
-  return { ...state, sessions, changes, drafts, abandoned, seq };
+  return { ...state, sessions, changes, drafts, abandoned, activity, seq };
 }
 
 function mergeMessages(base: readonly TutorMessage[], extra: readonly TutorMessage[]): TutorMessage[] {
@@ -176,7 +183,18 @@ export function tutorReducer(state: TutorState, action: TutorAction): TutorState
       const messages = mergeMessages(thread.messages, [action.message]);
       const draft = state.drafts[action.sessionId];
       const drafts = draft && (draft.messageId === action.message.id || action.message.role === "tutor") ? without(state.drafts, action.sessionId) : state.drafts;
-      return { ...state, drafts, threads: { ...state.threads, [action.sessionId]: { ...thread, messages } } };
+      // Progress lines belong to the turn: the reply replaces them.
+      const activity = action.message.role === "tutor" ? without(state.activity, action.sessionId) : state.activity;
+      return { ...state, drafts, activity, threads: { ...state.threads, [action.sessionId]: { ...thread, messages } } };
+    }
+    case "activity": {
+      const line = action.line.trim();
+      if (!line) return state;
+      const session = state.sessions.find((x) => x.id === action.sessionId);
+      // A line that arrives after the turn ended has nothing to sit under.
+      if (session && session.status !== "thinking") return state;
+      const lines = [...(state.activity[action.sessionId] ?? []), line].slice(-ACTIVITY_LINES);
+      return { ...state, activity: { ...state.activity, [action.sessionId]: lines } };
     }
     case "deleted":
       return {
@@ -186,6 +204,7 @@ export function tutorReducer(state: TutorState, action: TutorAction): TutorState
         drafts: without(state.drafts, action.id),
         changes: without(state.changes, action.id),
         abandoned: without(state.abandoned, action.id),
+        activity: without(state.activity, action.id),
       };
   }
 }
@@ -213,12 +232,14 @@ export function retryText(messages: readonly TutorMessage[]): string {
 }
 
 /** True when the conversation is waiting on a reply that is not coming (failed or stopped turn). */
-export function needsRetry(session: Pick<TutorSession, "status" | "completed">, messages: readonly TutorMessage[], loaded: boolean): boolean {
+export function needsRetry(session: Pick<TutorSession, "status" | "completed"> & { kind?: TutorSession["kind"] }, messages: readonly TutorMessage[], loaded: boolean): boolean {
   if (session.status === "thinking") return false;
   if (session.status === "failed") return true;
   if (!loaded || session.completed) return false;
   const last = messages[messages.length - 1];
-  return !last || last.role === "user";
+  // A tutor session opens with the tutor's message; a graph chat waits for the user's first one.
+  if (!last) return sessionKind(session) === "tutor";
+  return last.role === "user";
 }
 
 export const QUICK_ACTIONS = ["Show progress", "Harder", "Easier", "Just tell me"] as const;

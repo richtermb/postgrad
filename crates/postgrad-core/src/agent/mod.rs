@@ -11,7 +11,7 @@ pub mod stream;
 use serde::{Deserialize, Serialize};
 
 pub use command::{
-    build_command, build_tutor_command, AgentCommand, AgentInvocation, TutorInvocation,
+    build_command, build_tutor_command, AgentCommand, AgentInvocation, ChatAccess, TutorInvocation,
 };
 pub use detect::{choose_agent, detect_agents, DetectedAgents};
 pub use runner::{

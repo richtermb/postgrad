@@ -8,7 +8,7 @@ import type { Backend } from "./types";
  * in-memory mock with a sample vault.
  *
  * Mock scenarios, selected with `?mock=<name>`: default, empty, no-agent, no-permission,
- * tutor-fail. `?speed=<n>` scales the mock's simulated latencies (0 = immediate).
+ * tutor-fail, legacy (a vault from before provenance moved onto notes: it has "source" notes). `?speed=<n>` scales the mock's simulated latencies (0 = immediate).
  */
 
 export const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -23,7 +23,7 @@ declare global {
 function mockScenario(): MockScenario {
   if (typeof window === "undefined") return "default";
   const v = new URLSearchParams(window.location.search).get("mock");
-  return v === "empty" || v === "no-agent" || v === "no-permission" || v === "tutor-fail" ? v : "default";
+  return v === "empty" || v === "no-agent" || v === "no-permission" || v === "tutor-fail" || v === "legacy" ? v : "default";
 }
 
 function mockSpeed(): number | undefined {

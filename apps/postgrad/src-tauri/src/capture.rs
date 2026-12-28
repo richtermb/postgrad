@@ -498,6 +498,7 @@ mod tests {
             chars: 0,
             status: CaptureStatus::Pending,
             error: None,
+            notes: Vec::new(),
         };
         assert_eq!(display_title(&capture), "Entropy");
         capture.title = "  ".into();
@@ -519,6 +520,7 @@ mod tests {
             chars: 0,
             status: CaptureStatus::Pending,
             error: None,
+            notes: Vec::new(),
         };
         assert_eq!(saved_notification(&capture, None), "Saved: Entropy");
         let text = saved_notification(&capture, Some(NoticeKind::NoScreenRecording));

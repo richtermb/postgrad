@@ -19,6 +19,7 @@ import type { Graph, GraphNode, TutorMessage, TutorSession } from "./types";
 
 const session = (over: Partial<TutorSession> = {}): TutorSession => ({
   id: "s1",
+  kind: "tutor",
   title: "Entropy",
   topic: "Entropy",
   noteIds: [],

@@ -10,6 +10,7 @@ import type {
   GraphNode,
   Note,
   NoteRef,
+  NoteSource,
   Rating,
   SearchHit,
   Settings,
@@ -17,11 +18,14 @@ import type {
   TutorMessage,
   TutorSession,
 } from "../types";
+import { hasTitle } from "../captures";
+import { CURATOR_TITLE, sessionKind } from "../curator";
 import { masteryByNote } from "../tutor";
 import { linkKey, noteBody, tokenizeWikilinks } from "../wikilinks";
+import { curatorTitle, curatorTurn, type CuratorOp, type CuratorVault } from "./curator";
 import { computeStats, dueQueue, isDue, schedule, startOfDay, type ReviewLogEntry } from "./scheduler";
 import { createTutorState, streamChunks, tutorCompleted, tutorOverall, tutorSkills, tutorTurn, type MockTutorState, type SkillSeed } from "./tutor";
-import { incomingNotes, seedNotes, type IncomingNote, type SeedNote } from "./vault";
+import { incomingNotes, legacySourceNotes, seedNotes, seedProvenance, type IncomingNote, type SeedNote } from "./vault";
 
 /**
  * In-memory stand-in for the Tauri backend, used whenever the UI runs in a plain browser.
@@ -29,7 +33,8 @@ import { incomingNotes, seedNotes, type IncomingNote, type SeedNote } from "./va
  * does, so every screen behaves as it will in the app.
  */
 
-export type MockScenario = "default" | "empty" | "no-agent" | "no-permission" | "tutor-fail";
+/** `legacy` is a vault from before provenance moved onto notes: it still has notes of kind "source". */
+export type MockScenario = "default" | "empty" | "no-agent" | "no-permission" | "tutor-fail" | "legacy";
 
 /** Survives a page reload, so the mock can tell that the app was "restarted" after a permission request. */
 type MockStorage = Pick<Storage, "getItem" | "setItem">;
@@ -99,6 +104,8 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
       : { claude: "/Users/you/.local/bin/claude", codex: "/opt/homebrew/bin/codex" };
 
   const notes = new Map<string, StoredNote>();
+  /** Notes the graph chat deleted or merged away (the vault's `.trash/`). */
+  const trash = new Map<string, StoredNote>();
   const cards: Card[] = [];
   const captures: Capture[] = [];
   const runs: AgentRun[] = [];
@@ -161,6 +168,8 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
       status: Capture["status"],
       error: string | null = null,
     ): Capture => {
+      // A processed capture knows which notes were written from it, and they know it back.
+      const from = status === "processed" ? seedProvenance.find((p) => (url ? p.url === url : !!documentPath && !!p.document && p.document.split("/").pop() === documentPath.split("/").pop())) : undefined;
       const id = nextId("cap");
       return {
         id,
@@ -173,9 +182,13 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
         chars,
         status,
         error,
+        notes: (from?.notes ?? []).filter((n) => notes.has(n)),
       };
     };
+    if (scenario === "legacy") for (const seed of legacySourceNotes) addNote(seed, t0 - 18 * DAY, () => ({}));
     captures.push(
+      // The window title could not be read: the agent will title this one when it processes it.
+      cap(2 * MIN, "", "", null, null, 0, "pending"),
       cap(4 * MIN, "Kolmogorov complexity — Wikipedia", "Safari", "https://en.wikipedia.org/wiki/Kolmogorov_complexity", null, 5210, "pending"),
       cap(11 * MIN, "Tetrarchy — Wikipedia", "Arc", "https://en.wikipedia.org/wiki/Tetrarchy", null, 4388, "pending"),
       cap(
@@ -188,11 +201,23 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
         "failed",
         "Agent exited with code 1: API rate limit reached before the note was written. Nothing was changed in the vault.",
       ),
-      cap(2 * DAY, "The new frontier of genome engineering with CRISPR-Cas9", "Preview", null, "/Users/you/Downloads/doudna-charpentier-2014.pdf", 6120, "processed"),
-      cap(4 * DAY, "Symbiogenesis — Wikipedia", "Safari", "https://en.wikipedia.org/wiki/Symbiogenesis", null, 4875, "processed"),
-      cap(6 * DAY, "Central dogma of molecular biology — Wikipedia", "Safari", "https://en.wikipedia.org/wiki/Central_dogma_of_molecular_biology", null, 3991, "processed"),
-      cap(9 * DAY, "Second Punic War — Wikipedia", "Arc", "https://en.wikipedia.org/wiki/Second_Punic_War", null, 5602, "processed"),
+      // Processed captures carry the title the agent gave them.
+      cap(26 * HOUR, "Julius Caesar (Wikipedia)", "Safari", "https://en.wikipedia.org/wiki/Julius_Caesar", null, 6480, "processed"),
+      cap(2 * DAY, "CRISPR–Cas9 genome engineering", "Preview", null, "/Users/you/Downloads/doudna-charpentier-2014.pdf", 6120, "processed"),
+      cap(4 * DAY, "Symbiogenesis: the origin of organelles", "Safari", "https://en.wikipedia.org/wiki/Symbiogenesis", null, 4875, "processed"),
+      cap(6 * DAY, "The central dogma of molecular biology", "Safari", "https://en.wikipedia.org/wiki/Central_dogma_of_molecular_biology", null, 3991, "processed"),
+      cap(9 * DAY, "The Second Punic War", "Arc", "https://en.wikipedia.org/wiki/Second_Punic_War", null, 5602, "processed"),
     );
+    // Provenance lives on the notes themselves (new vaults have no separate "source" notes).
+    if (scenario !== "legacy") {
+      for (const p of seedProvenance) {
+        const from = captures.find((c) => c.status === "processed" && (p.url ? c.url === p.url : !!p.document && !!c.documentPath && c.documentPath.split("/").pop() === p.document.split("/").pop()));
+        for (const id of p.notes) {
+          const n = notes.get(id);
+          if (n) n.sources = [...(n.sources ?? []), { title: p.title, url: p.url, capture: from?.id ?? null }];
+        }
+      }
+    }
 
     const run = (
       ago: number,
@@ -209,7 +234,9 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
       runs.push({ id, kind, startedAt: iso(t0 - ago), finishedAt: iso(t0 - ago + secs * 1000), status, agent, captureIds, summary, error });
       logs.set(id, log);
     };
-    const [, , failed, crispr, symbio] = captures;
+    const failed = captures.find((c) => c.status === "failed");
+    const crispr = captures.find((c) => c.documentPath?.endsWith("doudna-charpentier-2014.pdf"));
+    const symbio = captures.find((c) => c.url?.endsWith("/Symbiogenesis"));
     run(
       3 * HOUR - 20_000,
       41,
@@ -238,19 +265,17 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
       "succeeded",
       "claude",
       [crispr?.id, symbio?.id].filter((x): x is string => !!x),
-      "Wrote 2 source notes and 6 concept notes (CRISPR, Virus, Endosymbiosis, Mitochondrion, ATP, Horizontal gene transfer); linked Enzyme and Protein folding. Added 13 flashcards.",
+      "Wrote 6 notes (CRISPR, Virus, Endosymbiosis, Mitochondrion, ATP, Horizontal gene transfer) and linked Enzyme and Protein folding. Added 13 flashcards.",
       null,
       [
         "$ claude -p --output-format stream-json (cwd: ~/postgrad)",
         "Reading 2 captures from inbox",
         "Looking at screenshot: “The new frontier of genome engineering with CRISPR-Cas9”",
         "Fetching the article for full context (web access on)",
-        "Writing sources/crispr-review-pdf.md",
         "Writing concepts/crispr.md",
         "Writing concepts/virus.md",
         "Linking concepts/enzyme.md ↔ concepts/crispr.md",
         "Looking at screenshot: “Symbiogenesis — Wikipedia”",
-        "Writing sources/symbiogenesis-wikipedia.md",
         "Writing concepts/endosymbiosis.md",
         "Updating concepts/mitochondrion.md (added section on bacterial origin)",
         "Writing concepts/horizontal-gene-transfer.md",
@@ -361,6 +386,7 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
       backlinks: backlinks.map(ref).sort((a, b) => a.title.localeCompare(b.title)),
       cards: clone(cards.filter((c) => c.noteId === id)),
       mastery: noteMastery().get(id) ?? null,
+      sources: clone(n.sources ?? []),
     };
   }
 
@@ -405,6 +431,7 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
     const agent = activeAgent();
     if (!agent) throw new Error("No agent CLI found. Install Claude Code or Codex to process captures.");
     if (runningRun()) throw new Error("An agent run is already in progress.");
+    if (curatorBusy()) throw new Error("The graph chat is editing your vault. Wait for it to finish, or stop it first.");
     cancelRequested = false;
     const run: AgentRun = {
       id: nextId("run"),
@@ -425,13 +452,16 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
 
   function takeIncoming(c: Capture): SeedNote {
     let i = incomingPool.findIndex((n) => n.match.test(c.title) && !notes.has(n.id));
+    // Otherwise take one that no other waiting capture is about.
+    const waiting = captures.filter((o) => o !== c && (o.status === "pending" || o.status === "processing"));
+    if (i === -1) i = incomingPool.findIndex((n) => !notes.has(n.id) && !waiting.some((o) => n.match.test(o.title)));
     if (i === -1) i = incomingPool.findIndex((n) => !notes.has(n.id));
     if (i !== -1) {
       const [n] = incomingPool.splice(i, 1);
       if (n) return n;
     }
     // Nothing prepared for this capture: write a short stub that still links into the vault.
-    const title = c.title.replace(/\s+[—–-]\s+Wikipedia$/, "").slice(0, 80) || "Untitled capture";
+    const title = (hasTitle(c) ? c.title.replace(/\s+[—–-]\s+Wikipedia$/, "").slice(0, 80) : "") || `Reading notes ${c.id.slice(-4)}`;
     const slug = linkKey(title) || c.id;
     const related = [...notes.values()].find((n) => n.kind === "concept");
     return {
@@ -439,7 +469,7 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
       title,
       kind: "concept",
       tags: ["unsorted"],
-      body: `Notes written from a capture of “${c.title}” in ${c.app}.\n\nThis is placeholder content from the mock agent.${related ? ` Related: [[${related.title}]].` : ""}`,
+      body: `Notes written from ${hasTitle(c) ? `a capture of “${c.title}”` : "an untitled capture"}${c.app ? ` in ${c.app}` : ""}.\n\nThis is placeholder content from the mock agent.${related ? ` Related: [[${related.title}]].` : ""}`,
       cards: [[`What was the capture “${title}” about?`, "This card was generated by the mock agent."]],
     };
   }
@@ -466,7 +496,7 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
       updateCapture(c, { status: "processing", error: null });
       await sleep(450);
       if (cancelled()) return;
-      log(run, `Looking at screenshot: “${c.title}”`);
+      log(run, hasTitle(c) ? `Looking at screenshot: “${c.title}”` : "Looking at screenshot (the window title is unknown)");
       await sleep(500);
       if (cancelled()) return;
       const note = takeIncoming(c);
@@ -486,32 +516,25 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
       await sleep(500);
       if (cancelled()) return;
 
-      const srcSlug = linkKey(c.title).slice(0, 60) || c.id;
-      const src: SeedNote = {
-        id: `sources/${srcSlug}`,
-        title: c.title,
-        kind: "source",
-        tags: note.tags.slice(0, 2),
-        frontmatter: { ...(c.url ? { url: c.url } : {}), ...(c.documentPath ? { document: c.documentPath } : {}), app: c.app, captured: c.capturedAt.slice(0, 10) },
-        body: `Captured from ${c.app}${c.url ? ` (${new URL(c.url).host})` : ""}.\n\n**Notes written from this capture**\n\n- [[${note.title}]]`,
-        cards: [],
-      };
-      log(run, `Writing ${src.id}.md`);
-      addNote(src, now(), () => ({}));
-      await sleep(300);
+      // Where the note came from is recorded on the note itself, not in a separate "source" note.
+      const provenance: NoteSource = { title: hasTitle(c) ? c.title : note.title, url: c.url, capture: c.id };
       log(run, `Writing ${note.id}.md`);
-      addNote(note, now(), () => ({}));
+      addNote({ ...note, sources: [provenance] }, now(), () => ({}));
       written.push(note.title);
       newCards += note.cards.length;
+      const touched = [note.id];
       // Give the new note a backlink from one existing neighbour, as a real agent would.
       const neighbour = related[0];
       if (neighbour && !neighbour.body.includes(`[[${note.title}]]`)) {
         neighbour.body += `\n\nSee also [[${note.title}]].`;
+        touched.push(neighbour.id);
         log(run, `Linking ${neighbour.id}.md ↔ ${note.id}.md`);
       }
       await sleep(300);
       log(run, `Writing ${note.cards.length} flashcard${note.cards.length === 1 ? "" : "s"}`);
-      updateCapture(c, { status: "processed", error: null });
+      // The agent titles the capture after what it turned out to be about.
+      log(run, `Titling the capture: “${note.title}”`);
+      updateCapture(c, { status: "processed", error: null, title: note.title, notes: touched });
       emit("vault:changed", null);
       await sleep(250);
     }
@@ -519,7 +542,7 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
     log(run, "Done");
     finishRun(run, {
       status: "succeeded",
-      summary: `Wrote ${written.length} concept note${written.length === 1 ? "" : "s"} (${written.join(", ")}) and ${todo.length} source note${todo.length === 1 ? "" : "s"}. Added ${newCards} flashcard${newCards === 1 ? "" : "s"}.`,
+      summary: `Wrote ${written.length} note${written.length === 1 ? "" : "s"} (${written.join(", ")}) and titled ${todo.length} capture${todo.length === 1 ? "" : "s"}. Added ${newCards} flashcard${newCards === 1 ? "" : "s"}.`,
     });
     emit("vault:changed", null);
   }
@@ -573,6 +596,7 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
       chars: 2400 + ((captureCount * 977) % 3800),
       status: "pending",
       error: null,
+      notes: [],
     };
     captures.unshift(c);
     emit("capture:created", clone(c));
@@ -592,7 +616,10 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
   type StoredTutor = {
     session: TutorSession;
     messages: TutorMessage[];
-    state: MockTutorState;
+    /** The Socratic state machine; a curator chat has none. */
+    state: MockTutorState | null;
+    /** Curator chats: an operation the last reply proposed, which "merge them" carries out. */
+    pending: CuratorOp | null;
     /** Turns attempted so far; the `tutor-fail` scenario fails the first and the third. */
     attempts: number;
     /** Bumped to abandon the turn in flight (cancel, delete). */
@@ -608,6 +635,7 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
   }
 
   function syncTutor(st: StoredTutor) {
+    if (!st.state) return;
     st.session.targetLevel = st.state.targetLevel;
     st.session.skills = tutorSkills(st.state);
     st.session.overall = tutorOverall(st.state);
@@ -661,6 +689,7 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
       emit("tutor:session", clone(st.session));
       return;
     }
+    if (!st.state) return;
     const { reply, state } = tutorTurn(st.state, userText);
     const messageId = nextId("tmsg");
     for (const text of streamChunks(reply)) {
@@ -705,9 +734,10 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
       say("tutor", turn.reply);
     }
     const st: StoredTutor = {
-      session: { id: nextId("tutor"), title, topic, noteIds, agent, createdAt: iso(t0 - startedAgo), updatedAt: iso(at), status: "idle", targetLevel: 4, skills: [], overall: 0, completed: false, error: null },
+      session: { id: nextId("tutor"), kind: "tutor", title, topic, noteIds, agent, createdAt: iso(t0 - startedAgo), updatedAt: iso(at), status: "idle", targetLevel: 4, skills: [], overall: 0, completed: false, error: null },
       messages,
       state,
+      pending: null,
       attempts: 2, // seeded sessions are past the turns the `tutor-fail` scenario fails
       token: 0,
     };
@@ -730,6 +760,109 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
       2 * HOUR,
       ["strong", "partial", "strong", "weak", "strong", "weak", "It is the least heat you must give off to erase one bit.", "strong", "strong", "Show progress", "partial"],
     );
+  }
+
+  // ── simulated graph chat ("curator") ──────────────────────────────────────────────────
+  const curatorVault: CuratorVault<StoredNote, Card> = {
+    notes,
+    cards,
+    trash,
+    create(from, { id, title, body }) {
+      const note: StoredNote = { id, title, body, kind: "concept", tags: [...from.tags], cards: [], sources: clone(from.sources ?? []), createdAt: now() };
+      notes.set(id, note);
+      return note;
+    },
+  };
+
+  /** True while a graph chat is working: only one thing may edit the vault at a time. */
+  function curatorBusy(except?: StoredTutor): boolean {
+    return [...tutors.values()].some((t) => t !== except && sessionKind(t.session) === "curator" && t.session.status === "thinking");
+  }
+
+  /** After a merge or delete: captures, sources and tutor sessions follow the notes that moved. */
+  function followRemoved(removed: string[], redirects: Record<string, string>) {
+    if (removed.length === 0) return;
+    const gone = new Set(removed);
+    const follow = (ids: string[]) => [...new Set(ids.flatMap((id) => (gone.has(id) ? (redirects[id] ?? []) : id)))];
+    for (const c of captures) if (c.notes.some((id) => gone.has(id))) c.notes = follow(c.notes);
+    for (const t of tutors.values()) {
+      if (!t.state) continue;
+      let touched = false;
+      for (const k of t.state.skills) if (k.note && gone.has(k.note)) {
+        k.note = redirects[k.note] ?? null;
+        touched = true;
+      }
+      if (t.session.noteIds.some((id) => gone.has(id))) {
+        t.session.noteIds = follow(t.session.noteIds);
+        touched = true;
+      }
+      if (touched) syncTutor(t);
+    }
+  }
+
+  function createCurator(agent: AgentKind, at: number): StoredTutor {
+    const t = iso(at);
+    const st: StoredTutor = {
+      session: { id: nextId("chat"), kind: "curator", title: CURATOR_TITLE, topic: "", noteIds: [], agent, createdAt: t, updatedAt: t, status: "idle", targetLevel: 0, skills: [], overall: 0, completed: false, error: null },
+      messages: [],
+      state: null,
+      pending: null,
+      attempts: 0,
+      token: 0,
+    };
+    tutors.set(st.session.id, st);
+    return st;
+  }
+
+  async function runCuratorTurn(st: StoredTutor, userText: string, contextNoteIds: string[]) {
+    const id = st.session.id;
+    const token = ++st.token;
+    const live = () => st.token === token && tutors.get(id) === st;
+    Object.assign(st.session, { status: "thinking", error: null, updatedAt: iso(now()) });
+    emit("tutor:session", clone(st.session));
+    await sleep(700);
+    if (!live()) return;
+    st.attempts++;
+    if (scenario === "tutor-fail" && st.attempts === 1) {
+      Object.assign(st.session, { status: "failed", updatedAt: iso(now()), error: `The agent exited before replying (${st.session.agent}: 529 overloaded_error — the model is temporarily overloaded). Nothing was changed in your vault.` });
+      emit("tutor:session", clone(st.session));
+      return;
+    }
+    // The edit happens here; the UI hears about it (`vault:changed`) when the turn is over.
+    const result = curatorTurn(curatorVault, userText, contextNoteIds, st.pending);
+    st.pending = result.pending;
+    followRemoved(result.removed, result.redirects);
+    for (const line of result.activity) {
+      emit("tutor:activity", { sessionId: id, line });
+      await sleep(420);
+      // Stopped mid-turn: what the agent already did to the vault stays done.
+      if (!live()) return void (result.changed && emit("vault:changed", null));
+    }
+    const messageId = nextId("tmsg");
+    for (const text of streamChunks(result.reply, 3)) {
+      emit("tutor:delta", { sessionId: id, messageId, text });
+      await sleep(45);
+      if (!live()) return void (result.changed && emit("vault:changed", null));
+    }
+    const message: TutorMessage = { id: messageId, role: "tutor", text: result.reply, createdAt: iso(now()) };
+    st.messages.push(message);
+    Object.assign(st.session, { status: "idle", updatedAt: message.createdAt });
+    emit("tutor:message", { sessionId: id, message: clone(message) });
+    emit("tutor:session", clone(st.session));
+    emit("vault:changed", null);
+  }
+
+  // An earlier graph chat, so that there is something to switch back to.
+  if (scenario !== "empty") {
+    const agent = activeAgent() ?? "claude";
+    const st = createCurator(agent, t0 - 5 * DAY);
+    const ask = "Add links between ATP and Gibbs free energy";
+    const answer = curatorTurn(curatorVault, ask, []);
+    st.messages.push(
+      { id: nextId("tmsg"), role: "user", text: ask, createdAt: iso(t0 - 5 * DAY) },
+      { id: nextId("tmsg"), role: "tutor", text: answer.reply, createdAt: iso(t0 - 5 * DAY + 14_000) },
+    );
+    Object.assign(st.session, { title: curatorTitle(ask), updatedAt: iso(t0 - 5 * DAY + 14_000) });
   }
 
   // ── simulated mouse shake (browser only) ──────────────────────────────────────────────
@@ -895,9 +1028,14 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
     getReviewStats: () => delay(computeStats(cards, reviewLog, pastReviewDays, settings.newCardsPerDay, now())),
 
     tutorListSessions: () => delay(clone(listTutorSessions())),
-    tutorStart: async ({ topic, noteIds, targetLevel }) => {
+    tutorStart: async ({ kind, topic, noteIds, targetLevel }) => {
       await sleep(80);
       const agent = activeAgent();
+      if (kind === "curator") {
+        if (!agent) throw new Error("No agent CLI found. Install Claude Code or Codex to use the graph chat.");
+        // No first message: the chat waits, idle, for the user's request.
+        return clone(createCurator(agent, now()).session);
+      }
       if (!agent) throw new Error("No agent CLI found. Install Claude Code or Codex to use the tutor.");
       const cleanTopic = topic?.trim() || null;
       const ids = noteIds.filter((id) => notes.has(id));
@@ -905,9 +1043,10 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
       const { title, topic: topicText, seeds, noteIds: used } = tutorCurriculum(cleanTopic, ids);
       const t = iso(now());
       const st: StoredTutor = {
-        session: { id: nextId("tutor"), title, topic: topicText, noteIds: used, agent, createdAt: t, updatedAt: t, status: "idle", targetLevel: 4, skills: [], overall: 0, completed: false, error: null },
+        session: { id: nextId("tutor"), kind: "tutor", title, topic: topicText, noteIds: used, agent, createdAt: t, updatedAt: t, status: "idle", targetLevel: 4, skills: [], overall: 0, completed: false, error: null },
         messages: [],
         state: createTutorState(title, seeds, targetLevel),
+        pending: null,
         attempts: 0,
         token: 0,
       };
@@ -921,14 +1060,21 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
       if (!st) return Promise.reject(new Error(`Tutor session not found: ${id}`));
       return delay({ session: clone(st.session), messages: clone(st.messages) });
     },
-    tutorSend: async (id, text) => {
+    tutorSend: async (id, text, contextNoteIds = []) => {
       await sleep(40);
       const st = tutors.get(id);
       if (!st) throw new Error(`Tutor session not found: ${id}`);
-      if (st.session.status === "thinking") throw new Error("The tutor is still replying. Wait for it to finish or stop it first.");
-      if (!activeAgent()) throw new Error("No agent CLI found. Install Claude Code or Codex to use the tutor.");
+      const curator = sessionKind(st.session) === "curator";
+      if (st.session.status === "thinking") throw new Error(curator ? "The agent is still working on your last request. Wait for it to finish or stop it first." : "The tutor is still replying. Wait for it to finish or stop it first.");
+      if (!activeAgent()) throw new Error(`No agent CLI found. Install Claude Code or Codex to use the ${curator ? "graph chat" : "tutor"}.`);
       const body = text.trim();
       if (!body) throw new Error("Write a message first.");
+      if (curator) {
+        // Only one thing may edit the vault at a time.
+        const run = runningRun();
+        if (run) throw new Error(`The agent is busy ${run.kind === "ingest" ? "processing your inbox" : "reorganizing your vault"}. Try again when that run has finished.`);
+        if (curatorBusy(st)) throw new Error("Another graph chat is editing your vault. Try again when it has finished.");
+      }
       // Resending the message of a failed or stopped turn retries it rather than repeating it.
       const last = st.messages[st.messages.length - 1];
       let message: TutorMessage;
@@ -938,7 +1084,10 @@ export function createMockBackend(opts: MockOptions = {}): MockBackend {
         st.messages.push(message);
         emit("tutor:message", { sessionId: id, message: clone(message) });
       }
-      void runTutorTurn(st, body);
+      if (curator) {
+        if (st.session.title === CURATOR_TITLE) st.session.title = curatorTitle(body);
+        void runCuratorTurn(st, body, contextNoteIds.filter((n) => notes.has(n)));
+      } else void runTutorTurn(st, body);
       return clone(message);
     },
     tutorCancel: (id) => {

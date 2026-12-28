@@ -97,6 +97,18 @@ pub fn run() {
                     let _ = window.hide();
                 }
             }
+            // Coming back to postgrad (typically from Obsidian): tidy the
+            // vault off the UI thread, so notes edited or created meanwhile
+            // are consistent before they are shown. Skipped while an agent
+            // is writing the vault.
+            if let WindowEvent::Focused(true) = event {
+                if let Some(state) = window.try_state::<AppState>() {
+                    let core = state.core.clone();
+                    std::thread::spawn(move || {
+                        let _ = core.tidy_vault();
+                    });
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_settings,

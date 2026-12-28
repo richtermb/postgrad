@@ -155,6 +155,7 @@ mod tests {
             chars: 1234,
             status: CaptureStatus::Processing,
             error: None,
+            notes: Vec::new(),
         }
     }
 
@@ -205,9 +206,17 @@ mod tests {
             "CLAUDE.md",
             "status: failed",
             "status: processed",
-            "sources/<slug>.md",
-            "concepts/<slug>.md",
+            "concepts/<title>.md",
             "capture: <capture id>",
+            "frontmatter list `sources`",
+            "never create\n     anything in `sources/`",
+            "with and without diacritics",
+            "\"(Wikipedia)\"",
+            "do not\n   create a second one",
+            "set `title:` to a short human title",
+            "Never invent or guess one",
+            "set `notes:` to a YAML list",
+            "- concepts/Hugo Chávez",
             "## Flashcards",
             "3 to 8 cards",
             "yes/no",
@@ -274,6 +283,9 @@ mod tests {
         assert!(!prompt.contains("{{"));
         for needle in [
             "Merge duplicate concepts",
+            "Fold away source notes",
+            "`sources` frontmatter list",
+            "trash: true",
             "Fix broken links",
             "Add missing links",
             "Improve weak flashcards",
@@ -297,7 +309,7 @@ mod tests {
             .skip(1)
             .filter_map(|rest| rest.split("\n```").next())
             .collect();
-        assert_eq!(examples.len(), 3);
+        assert_eq!(examples.len(), 2);
         let concept =
             crate::notes::parse_note("concepts/shannon-entropy", "/v/x.md".into(), examples[0]);
         assert_eq!(concept.title, "Shannon entropy");
@@ -310,14 +322,19 @@ mod tests {
         assert!(concept.cards[0].answer.ends_with("encode its outcomes."));
         assert_eq!(concept.cards[1].answer, "1 bit.");
         assert!(concept.link_targets.contains(&"Bit".to_string()));
-        let source = crate::notes::parse_note("sources/x", "/v/y.md".into(), examples[1]);
-        assert_eq!(source.title, "A Mathematical Theory of Communication");
-        assert!(source.cards.is_empty());
+        // Provenance lives in the concept's frontmatter, not in a source note.
         assert_eq!(
-            crate::frontmatter::get_string(&source.frontmatter, "capture").unwrap(),
-            "20260131T101502-0412870003"
+            crate::notes::parse_sources(&concept.frontmatter),
+            [crate::notes::NoteSource {
+                title: "A Mathematical Theory of Communication (Shannon, 1948)".into(),
+                url: Some("https://example.org/shannon1948.pdf".into()),
+                capture: Some("20260131T101502-0412870003".into()),
+            }]
         );
-        let cards = crate::cards::parse_cards("concepts/example", examples[2]);
+        assert!(!concept.body.contains("## Sources"));
+        assert!(!conventions.contains("## Source notes"));
+        assert!(conventions.contains("trash: true"));
+        let cards = crate::cards::parse_cards("concepts/example", examples[1]);
         assert_eq!(cards.len(), 2);
         assert!(cards[0]
             .answer

@@ -43,11 +43,31 @@ pub enum TutorStatus {
     Failed,
 }
 
+/// What a chat session is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TutorKind {
+    /// A Socratic tutoring session: the agent reads the notes and changes
+    /// nothing.
+    #[default]
+    Tutor,
+    /// The graph chat: the agent changes the vault as the owner asks.
+    Curator,
+}
+
+/// The title of a graph chat until the user's first message names it.
+pub const CURATOR_TITLE: &str = "Graph chat";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TutorSession {
     pub id: String,
+    /// Sessions stored before the graph chat existed have no kind: they are
+    /// tutoring sessions.
+    #[serde(default)]
+    pub kind: TutorKind,
     pub title: String,
+    /// Empty for a graph chat that was started without one.
     pub topic: String,
     /// The notes the session covers.
     pub note_ids: Vec<String>,
@@ -150,6 +170,7 @@ mod tests {
     fn json_contract() {
         let session = TutorSession {
             id: "20260301T101502-0000000001".into(),
+            kind: TutorKind::Tutor,
             title: "Entropy".into(),
             topic: "Entropy".into(),
             note_ids: vec!["concepts/entropy".into()],
@@ -172,6 +193,7 @@ mod tests {
             serde_json::to_value(&session).unwrap(),
             json!({
                 "id": "20260301T101502-0000000001",
+                "kind": "tutor",
                 "title": "Entropy",
                 "topic": "Entropy",
                 "noteIds": ["concepts/entropy"],
@@ -201,6 +223,7 @@ mod tests {
             json!([{ "id": "m1", "role": "tutor", "text": "What is entropy?", "createdAt": "2026-03-01T10:16:00Z" }])
         );
         assert_eq!(serde_json::to_value(TutorRole::User).unwrap(), "user");
+        assert_eq!(serde_json::to_value(TutorKind::Curator).unwrap(), "curator");
         assert_eq!(serde_json::to_value(TutorStatus::Failed).unwrap(), "failed");
         assert_eq!(serde_json::to_value(TutorStatus::Idle).unwrap(), "idle");
     }

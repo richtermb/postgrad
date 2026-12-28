@@ -34,8 +34,24 @@ pub struct AgentInvocation<'a> {
     pub home: Option<PathBuf>,
 }
 
+/// The tools an agent that writes the vault gets. There is deliberately no
+/// `Bash`: under `--permission-mode acceptEdits` Claude Code runs file
+/// commands such as `rm` inside the working directory without asking,
+/// whatever `--allowedTools` says, so a pattern like `Bash(mv:*)` does not
+/// confine it. Notes are removed by marking them `trash: true` instead (see
+/// `notes::sweep_trash`).
 const CLAUDE_TOOLS: [&str; 5] = ["Read", "Write", "Edit", "Glob", "Grep"];
 const CLAUDE_WEB_TOOLS: [&str; 2] = ["WebFetch", "WebSearch"];
+
+/// The built-in tools a vault-writing Claude run has, web tools included
+/// only with web access.
+fn claude_write_tools(web_access: bool) -> Vec<&'static str> {
+    let mut tools = CLAUDE_TOOLS.to_vec();
+    if web_access {
+        tools.extend(CLAUDE_WEB_TOOLS);
+    }
+    tools
+}
 
 /// Variables that make Claude Code believe it is nested inside another
 /// session (relevant when the app is started from a terminal during
@@ -48,6 +64,7 @@ pub fn build_command(inv: &AgentInvocation<'_>) -> AgentCommand {
     let mut args: Vec<String> = Vec::new();
     match inv.kind {
         AgentKind::Claude => {
+            let tools = claude_write_tools(inv.web_access);
             args.extend([
                 s("-p"),
                 s(inv.prompt),
@@ -56,12 +73,14 @@ pub fn build_command(inv: &AgentInvocation<'_>) -> AgentCommand {
                 s("--verbose"),
                 s("--permission-mode"),
                 s("acceptEdits"),
+                // `--tools` limits which built-in tools exist at all (so
+                // there is no Bash); `--allowedTools` lets those run without
+                // a permission prompt.
+                s("--tools"),
+                tools.join(","),
                 s("--allowedTools"),
             ]);
-            args.extend(CLAUDE_TOOLS.iter().map(|tool| s(tool)));
-            if inv.web_access {
-                args.extend(CLAUDE_WEB_TOOLS.iter().map(|tool| s(tool)));
-            }
+            args.extend(tools.iter().map(|tool| s(tool)));
         }
         AgentKind::Codex => {
             args.extend([
@@ -94,11 +113,23 @@ pub fn build_command(inv: &AgentInvocation<'_>) -> AgentCommand {
     )
 }
 
-/// One turn of a tutoring conversation: a read-only agent process that
-/// either opens the conversation or resumes the CLI's own record of it.
+/// What the agent of a chat turn may do to the vault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatAccess {
+    /// The tutor: reads the notes, changes nothing.
+    ReadOnly,
+    /// The curator: reads and writes the notes, with the web tools when
+    /// `web` is set.
+    Write { web: bool },
+}
+
+/// One turn of a chat with the agent (a tutoring session or the graph
+/// chat): one agent process that either opens the conversation or resumes
+/// the CLI's own record of it.
 #[derive(Debug, Clone)]
 pub struct TutorInvocation<'a> {
     pub kind: AgentKind,
+    pub access: ChatAccess,
     /// Resolved path of the CLI.
     pub binary: &'a Path,
     pub vault: &'a Path,
@@ -133,14 +164,19 @@ pub fn build_tutor_command(inv: &TutorInvocation<'_>) -> AgentCommand {
                 // keeps its history, not the flags it was started with.
                 s("--append-system-prompt"),
                 s(inv.system_prompt),
-                // `--tools` limits which built-in tools exist at all;
-                // `--allowedTools` lets those run without a permission
-                // prompt. No permission mode that accepts edits is given.
-                s("--tools"),
-                TUTOR_CLAUDE_TOOLS.join(","),
-                s("--allowedTools"),
             ]);
-            args.extend(TUTOR_CLAUDE_TOOLS.iter().map(|tool| s(tool)));
+            let tools = match inv.access {
+                // No permission mode that accepts edits is given.
+                ChatAccess::ReadOnly => TUTOR_CLAUDE_TOOLS.to_vec(),
+                ChatAccess::Write { web } => {
+                    args.extend([s("--permission-mode"), s("acceptEdits")]);
+                    claude_write_tools(web)
+                }
+            };
+            // `--tools` limits which built-in tools exist at all;
+            // `--allowedTools` lets those run without a permission prompt.
+            args.extend([s("--tools"), tools.join(","), s("--allowedTools")]);
+            args.extend(tools.iter().map(|tool| s(tool)));
             if let Some(session) = inv.resume {
                 args.extend([s("--resume"), s(session)]);
             }
@@ -156,10 +192,19 @@ pub fn build_tutor_command(inv: &TutorInvocation<'_>) -> AgentCommand {
                 s("--json"),
                 s("--skip-git-repo-check"),
                 s("--sandbox"),
-                s("read-only"),
-                s("-C"),
-                inv.vault.to_string_lossy().into_owned(),
             ]);
+            match inv.access {
+                ChatAccess::ReadOnly => args.push(s("read-only")),
+                ChatAccess::Write { web } => {
+                    args.push(s("workspace-write"));
+                    if web {
+                        // The workspace-write sandbox has no network unless
+                        // enabled.
+                        args.extend([s("-c"), s("sandbox_workspace_write.network_access=true")]);
+                    }
+                }
+            }
+            args.extend([s("-C"), inv.vault.to_string_lossy().into_owned()]);
             match inv.resume {
                 Some(thread) => args.extend([s("resume"), s(thread), s("--"), s(inv.text)]),
                 // Codex has no system-prompt flag: the instructions open the
@@ -259,6 +304,8 @@ mod tests {
                 "--verbose",
                 "--permission-mode",
                 "acceptEdits",
+                "--tools",
+                "Read,Write,Edit,Glob,Grep,WebFetch,WebSearch",
                 "--allowedTools",
                 "Read",
                 "Write",
@@ -270,6 +317,8 @@ mod tests {
             ]
         );
         assert!(command.env_remove.contains(&"CLAUDECODE".to_string()));
+        // No shell: a note is removed by marking it, never by `rm`.
+        assert!(!command.args.iter().any(|a| a.contains("Bash")));
     }
 
     #[test]
@@ -277,6 +326,8 @@ mod tests {
         let command = build_command(&invocation(AgentKind::Claude, &[], false));
         assert!(!command.args.iter().any(|a| a.starts_with("Web")));
         assert_eq!(command.args.last().unwrap(), "Grep");
+        let pos = command.args.iter().position(|a| a == "--tools").unwrap();
+        assert_eq!(command.args[pos + 1], "Read,Write,Edit,Glob,Grep");
     }
 
     #[test]
@@ -349,6 +400,7 @@ mod tests {
     fn tutor<'a>(kind: AgentKind, text: &'a str, resume: Option<&'a str>) -> TutorInvocation<'a> {
         TutorInvocation {
             kind,
+            access: ChatAccess::ReadOnly,
             binary: Path::new("/opt/homebrew/bin/tool"),
             vault: Path::new("/Users/me/postgrad"),
             system_prompt: "You are a tutor.\n",
@@ -439,6 +491,132 @@ mod tests {
                 "thread-9",
                 "--",
                 "--help"
+            ]
+        );
+    }
+
+    fn curator<'a>(
+        kind: AgentKind,
+        web: bool,
+        text: &'a str,
+        resume: Option<&'a str>,
+    ) -> TutorInvocation<'a> {
+        TutorInvocation {
+            access: ChatAccess::Write { web },
+            system_prompt: "You are the librarian.\n",
+            ..tutor(kind, text, resume)
+        }
+    }
+
+    #[test]
+    fn claude_curator_first_turn_writes_the_vault_without_a_shell() {
+        let command =
+            build_tutor_command(&curator(AgentKind::Claude, false, "merge A into B", None));
+        assert_eq!(
+            command.args,
+            [
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--include-partial-messages",
+                "--append-system-prompt",
+                "You are the librarian.\n",
+                "--permission-mode",
+                "acceptEdits",
+                "--tools",
+                "Read,Write,Edit,Glob,Grep",
+                "--allowedTools",
+                "Read",
+                "Write",
+                "Edit",
+                "Glob",
+                "Grep",
+                "--",
+                "merge A into B"
+            ]
+        );
+        assert_eq!(command.cwd, Path::new("/Users/me/postgrad"));
+        for forbidden in ["Bash", "Web", "bypassPermissions", "--dangerously"] {
+            assert!(
+                !command.args.iter().any(|a| a.contains(forbidden)),
+                "{forbidden}"
+            );
+        }
+    }
+
+    #[test]
+    fn claude_curator_gets_web_tools_only_with_web_access_and_resumes() {
+        let command = build_tutor_command(&curator(
+            AgentKind::Claude,
+            true,
+            "--retag these",
+            Some("sess-7"),
+        ));
+        let pos = command.args.iter().position(|a| a == "--tools").unwrap();
+        assert_eq!(
+            command.args[pos + 1..pos + 10],
+            [
+                "Read,Write,Edit,Glob,Grep,WebFetch,WebSearch",
+                "--allowedTools",
+                "Read",
+                "Write",
+                "Edit",
+                "Glob",
+                "Grep",
+                "WebFetch",
+                "WebSearch"
+            ]
+        );
+        let n = command.args.len();
+        assert_eq!(
+            command.args[n - 4..],
+            ["--resume", "sess-7", "--", "--retag these"]
+        );
+        assert!(command.args.contains(&"acceptEdits".to_string()));
+        assert!(command.args.contains(&"--append-system-prompt".to_string()));
+        assert!(!command.args.iter().any(|a| a.contains("Bash")));
+    }
+
+    #[test]
+    fn codex_curator_runs_in_the_workspace_write_sandbox() {
+        let first = build_tutor_command(&curator(AgentKind::Codex, false, "merge A into B", None));
+        assert_eq!(
+            first.args,
+            [
+                "exec",
+                "--json",
+                "--skip-git-repo-check",
+                "--sandbox",
+                "workspace-write",
+                "-C",
+                "/Users/me/postgrad",
+                "--",
+                "You are the librarian.\n\n---\n\nmerge A into B"
+            ]
+        );
+        let later = build_tutor_command(&curator(
+            AgentKind::Codex,
+            true,
+            "and delete C",
+            Some("thread-3"),
+        ));
+        assert_eq!(
+            later.args,
+            [
+                "exec",
+                "--json",
+                "--skip-git-repo-check",
+                "--sandbox",
+                "workspace-write",
+                "-c",
+                "sandbox_workspace_write.network_access=true",
+                "-C",
+                "/Users/me/postgrad",
+                "resume",
+                "thread-3",
+                "--",
+                "and delete C"
             ]
         );
     }

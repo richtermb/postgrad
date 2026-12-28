@@ -9,7 +9,8 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use postgrad_core::{
-    AgentKind, DetectedAgents, Error, Event, Postgrad, TutorRole, TutorSession, TutorStatus,
+    AgentKind, DetectedAgents, Error, Event, Postgrad, TutorKind, TutorRole, TutorSession,
+    TutorStatus,
 };
 
 /// A fake `claude` for tutor turns. Every invocation records its arguments
@@ -159,7 +160,12 @@ impl Env {
     fn start_on_entropy(&self) -> TutorSession {
         let session = self
             .app
-            .tutor_start(None, vec!["concepts/entropy".into()], None)
+            .tutor_start(
+                TutorKind::Tutor,
+                None,
+                vec!["concepts/entropy".into()],
+                None,
+            )
             .unwrap();
         self.wait_for_turn_end();
         session
@@ -207,7 +213,12 @@ fn first_turn_streams_the_question_and_builds_the_skill_map() {
     let env = env();
     let session = env
         .app
-        .tutor_start(None, vec!["Concepts/Entropy.md".into()], None)
+        .tutor_start(
+            TutorKind::Tutor,
+            None,
+            vec!["Concepts/Entropy.md".into()],
+            None,
+        )
         .unwrap();
     // Returned at once, before the tutor has said anything.
     assert_eq!(session.status, TutorStatus::Thinking);
@@ -323,7 +334,7 @@ fn second_turn_resumes_the_agent_session_and_raises_mastery() {
 
     let sent = env
         .app
-        .tutor_send(&session.id, "  It measures disorder.  ")
+        .tutor_send(&session.id, "  It measures disorder.  ", &[])
         .unwrap();
     assert_eq!(sent.role, TutorRole::User);
     assert_eq!(sent.text, "It measures disorder.");
@@ -416,13 +427,13 @@ fn only_one_turn_per_session_and_cancel_returns_to_idle() {
     let session = env.start_on_entropy();
     let before = env.app.tutor_get_session(&session.id).unwrap();
 
-    let sent = env.app.tutor_send(&session.id, "slow").unwrap();
+    let sent = env.app.tutor_send(&session.id, "slow", &[]).unwrap();
     env.wait_for(
         "the tutor to start answering",
         |event| matches!(event, Event::TutorDelta { text, .. } if text == "Let me think"),
     );
     assert!(matches!(
-        env.app.tutor_send(&session.id, "again"),
+        env.app.tutor_send(&session.id, "again", &[]),
         Err(Error::TutorBusy)
     ));
     // The vault cannot be switched away under a running turn.
@@ -457,7 +468,7 @@ fn only_one_turn_per_session_and_cancel_returns_to_idle() {
     assert!(!env.app.tutor_cancel(&session.id), "nothing left to cancel");
 
     // And the conversation carries on.
-    env.app.tutor_send(&session.id, "disorder").unwrap();
+    env.app.tutor_send(&session.id, "disorder", &[]).unwrap();
     env.wait_for_turn_end();
     assert_eq!(
         env.app
@@ -474,7 +485,7 @@ fn failed_turn_is_reported_and_the_next_message_resumes() {
     let env = env();
     let session = env.start_on_entropy();
 
-    env.app.tutor_send(&session.id, "fail").unwrap();
+    env.app.tutor_send(&session.id, "fail", &[]).unwrap();
     let events = env.wait_for_turn_end();
     let Some(Event::TutorSessionUpdated(failed)) = events.last() else {
         panic!("{events:#?}");
@@ -487,7 +498,7 @@ fn failed_turn_is_reported_and_the_next_message_resumes() {
     assert_eq!(failed.skills.len(), 2, "the map survives a failed turn");
     assert_eq!(env.session_file(&session.id)["agentSessionId"], "sess-42");
 
-    env.app.tutor_send(&session.id, "disorder").unwrap();
+    env.app.tutor_send(&session.id, "disorder", &[]).unwrap();
     let events = env.wait_for_turn_end();
     assert!(events
         .iter()
@@ -502,7 +513,7 @@ fn timeout_fails_the_turn() {
     let env = env();
     let session = env.start_on_entropy();
     env.app.set_tutor_timeout(Duration::from_millis(400));
-    env.app.tutor_send(&session.id, "slow").unwrap();
+    env.app.tutor_send(&session.id, "slow", &[]).unwrap();
     let events = env.wait_for_turn_end();
     let Some(Event::TutorSessionUpdated(failed)) = events.last() else {
         panic!("{events:#?}");
@@ -517,7 +528,7 @@ fn malformed_skill_map_keeps_the_text_and_the_old_map() {
     let session = env.start_on_entropy();
     let before = env.app.tutor_get_session(&session.id).unwrap().session;
 
-    env.app.tutor_send(&session.id, "bad").unwrap();
+    env.app.tutor_send(&session.id, "bad", &[]).unwrap();
     let events = env.wait_for_turn_end();
     let reply = events
         .iter()
@@ -547,20 +558,21 @@ fn malformed_skill_map_keeps_the_text_and_the_old_map() {
 fn start_validates_its_input() {
     let env = env();
     assert!(matches!(
-        env.app.tutor_start(None, vec![], None),
-        Err(Error::Invalid(_))
-    ));
-    assert!(matches!(
-        env.app.tutor_start(Some("   ".into()), vec![], Some(5)),
+        env.app.tutor_start(TutorKind::Tutor, None, vec![], None),
         Err(Error::Invalid(_))
     ));
     assert!(matches!(
         env.app
-            .tutor_start(None, vec!["concepts/nope".into()], None),
+            .tutor_start(TutorKind::Tutor, Some("   ".into()), vec![], Some(5)),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        env.app
+            .tutor_start(TutorKind::Tutor, None, vec!["concepts/nope".into()], None),
         Err(Error::NotFound(_))
     ));
     assert!(matches!(
-        env.app.tutor_send("nope", "hello"),
+        env.app.tutor_send("nope", "hello", &[]),
         Err(Error::NotFound(_))
     ));
     assert!(matches!(
@@ -573,7 +585,8 @@ fn start_validates_its_input() {
     ));
     env.app.set_agent_paths(Some(DetectedAgents::default()));
     assert!(matches!(
-        env.app.tutor_start(Some("Entropy".into()), vec![], None),
+        env.app
+            .tutor_start(TutorKind::Tutor, Some("Entropy".into()), vec![], None),
         Err(Error::NoAgent)
     ));
     assert!(env.app.tutor_list_sessions().is_empty());
@@ -586,6 +599,7 @@ fn topic_sessions_list_newest_first_and_empty_messages_are_refused() {
     let first = env
         .app
         .tutor_start(
+            TutorKind::Tutor,
             Some("  Information   theory ".into()),
             vec![
                 "concepts/bit".into(),
@@ -612,7 +626,12 @@ fn topic_sessions_list_newest_first_and_empty_messages_are_refused() {
 
     let second = env
         .app
-        .tutor_start(Some("Thermodynamics".into()), vec![], None)
+        .tutor_start(
+            TutorKind::Tutor,
+            Some("Thermodynamics".into()),
+            vec![],
+            None,
+        )
         .unwrap();
     assert!(second.note_ids.is_empty());
     env.wait_for_turn_end();
@@ -628,12 +647,12 @@ fn topic_sessions_list_newest_first_and_empty_messages_are_refused() {
     );
 
     assert!(matches!(
-        env.app.tutor_send(&first.id, "  \n "),
+        env.app.tutor_send(&first.id, "  \n ", &[]),
         Err(Error::Invalid(_))
     ));
     // Two sessions may think at the same time.
-    env.app.tutor_send(&first.id, "slow").unwrap();
-    env.app.tutor_send(&second.id, "disorder").unwrap();
+    env.app.tutor_send(&first.id, "slow", &[]).unwrap();
+    env.app.tutor_send(&second.id, "disorder", &[]).unwrap();
     env.wait_for("the second session's reply", |event| {
         matches!(event, Event::TutorSessionUpdated(s) if s.id == second.id && s.status == TutorStatus::Idle)
     });
@@ -647,7 +666,7 @@ fn topic_sessions_list_newest_first_and_empty_messages_are_refused() {
 fn deleting_a_session_removes_its_mastery_and_stops_its_turn() {
     let env = env();
     let session = env.start_on_entropy();
-    env.app.tutor_send(&session.id, "disorder").unwrap();
+    env.app.tutor_send(&session.id, "disorder", &[]).unwrap();
     env.wait_for_turn_end();
     assert_eq!(
         env.app.get_note("concepts/entropy").unwrap().mastery,
@@ -655,7 +674,7 @@ fn deleting_a_session_removes_its_mastery_and_stops_its_turn() {
     );
 
     // Delete while a reply is being written.
-    env.app.tutor_send(&session.id, "slow").unwrap();
+    env.app.tutor_send(&session.id, "slow", &[]).unwrap();
     env.wait_for("the tutor to start answering", |event| {
         matches!(event, Event::TutorDelta { .. })
     });
@@ -724,7 +743,7 @@ fn reopening_marks_an_interrupted_session_failed_and_it_resumes() {
         ),
         codex: None,
     }));
-    reopened.tutor_send(&session.id, "disorder").unwrap();
+    reopened.tutor_send(&session.id, "disorder", &[]).unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let event = events
@@ -752,7 +771,7 @@ fn a_missing_agent_fails_the_turn_and_a_first_turn_is_retried_from_scratch() {
     fs::write(env.dir.path().join("bin/claude"), "#!/bin/sh\nexit 7\n").unwrap();
     let session = env
         .app
-        .tutor_start(Some("Entropy".into()), vec![], None)
+        .tutor_start(TutorKind::Tutor, Some("Entropy".into()), vec![], None)
         .unwrap();
     let events = env.wait_for_turn_end();
     let Some(Event::TutorSessionUpdated(failed)) = events.last() else {
@@ -769,7 +788,7 @@ fn a_missing_agent_fails_the_turn_and_a_first_turn_is_retried_from_scratch() {
     // session to resume, the kickoff plus what they wrote.
     env.install(AgentKind::Claude, FAKE_CLAUDE);
     env.app
-        .tutor_send(&session.id, "I know the basics")
+        .tutor_send(&session.id, "I know the basics", &[])
         .unwrap();
     env.wait_for_turn_end();
     let args = env.turn_args(0);
@@ -783,7 +802,7 @@ fn a_missing_agent_fails_the_turn_and_a_first_turn_is_retried_from_scratch() {
 
     // A session whose CLI is no longer installed says so.
     env.app.set_agent_paths(Some(DetectedAgents::default()));
-    env.app.tutor_send(&session.id, "hello").unwrap();
+    env.app.tutor_send(&session.id, "hello", &[]).unwrap();
     let events = env.wait_for_turn_end();
     let Some(Event::TutorSessionUpdated(failed)) = events.last() else {
         panic!("{events:#?}");
@@ -797,7 +816,7 @@ fn codex_sessions_start_and_resume_a_thread() {
     env.install(AgentKind::Codex, FAKE_CODEX);
     let session = env
         .app
-        .tutor_start(Some("Bits".into()), vec![], Some(5))
+        .tutor_start(TutorKind::Tutor, Some("Bits".into()), vec![], Some(5))
         .unwrap();
     assert_eq!(session.agent, AgentKind::Codex);
     let events = env.wait_for_turn_end();
@@ -833,7 +852,9 @@ fn codex_sessions_start_and_resume_a_thread() {
     assert!(args[8].starts_with("<!-- Adapted from Jane Street's socratic-tutor skill"));
     assert_eq!(args.last().unwrap(), "Begin the session.");
 
-    env.app.tutor_send(&session.id, "A binary digit").unwrap();
+    env.app
+        .tutor_send(&session.id, "A binary digit", &[])
+        .unwrap();
     env.wait_for_turn_end();
     let args = env.turn_args(1);
     assert_eq!(

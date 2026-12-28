@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { sessionsOfKind } from "../curator";
 import type { TutorMessage, TutorSession } from "../types";
 import { createMockBackend } from "./backend";
 import { createTutorState, judge, parseCommand, streamChunks, tutorCompleted, tutorOverall, tutorSkills, tutorTurn, type MockTutorState, type SkillSeed } from "./tutor";
@@ -213,7 +214,7 @@ describe("mock backend: tutor sessions", () => {
 
   it("seeds a completed session and one in progress, and derives note mastery from them", async () => {
     const api = createMockBackend({ speed: 0 });
-    const list = await api.tutorListSessions();
+    const list = sessionsOfKind(await api.tutorListSessions(), "tutor");
     expect(list).toHaveLength(2);
     expect(list.map((s) => s.completed)).toEqual([false, true]); // newest first
     const [current, done] = list as [TutorSession, TutorSession];
@@ -241,7 +242,7 @@ describe("mock backend: tutor sessions", () => {
   it("starts at once as 'thinking', then streams the first message as cumulative deltas", async () => {
     const api = createMockBackend({ speed: 1 });
     const seen = watch(api);
-    const started = api.tutorStart({ topic: null, noteIds: ["concepts/dna", "concepts/rna", "concepts/ribosome", "concepts/genetic-code"], targetLevel: null });
+    const started = api.tutorStart({ kind: "tutor", topic: null, noteIds: ["concepts/dna", "concepts/rna", "concepts/ribosome", "concepts/genetic-code"], targetLevel: null });
     await vi.advanceTimersByTimeAsync(100);
     const session = await started;
     expect(session.status).toBe("thinking");
@@ -249,7 +250,7 @@ describe("mock backend: tutor sessions", () => {
     expect(session.targetLevel).toBe(4);
     expect(session.skills.map((k) => k.name)).toEqual(["DNA", "RNA", "Ribosome", "Genetic code"]);
     expect(seen.deltas).toHaveLength(0); // still thinking
-    const busy = expect(api.tutorSend(session.id, "hello")).rejects.toThrow(/still replying/);
+    const busy = expect(api.tutorSend(session.id, "hello", [])).rejects.toThrow(/still replying/);
     await vi.advanceTimersByTimeAsync(50);
     await busy;
 
@@ -274,10 +275,10 @@ describe("mock backend: tutor sessions", () => {
   it("answers move the skill map, and the levels reach the graph as mastery", async () => {
     const api = createMockBackend({ speed: 0 });
     const seen = watch(api);
-    const s = await api.tutorStart({ topic: null, noteIds: ["concepts/dna", "concepts/rna", "concepts/ribosome", "concepts/genetic-code"], targetLevel: 4 });
+    const s = await api.tutorStart({ kind: "tutor", topic: null, noteIds: ["concepts/dna", "concepts/rna", "concepts/ribosome", "concepts/genetic-code"], targetLevel: 4 });
     await vi.runAllTimersAsync();
     const answer = async (text: string) => {
-      const m = await api.tutorSend(s.id, text);
+      const m = await api.tutorSend(s.id, text, []);
       await vi.runAllTimersAsync();
       return m;
     };
@@ -306,7 +307,7 @@ describe("mock backend: tutor sessions", () => {
   it("can be cancelled mid-stream: no final message, the session goes idle, and the turn can be asked again", async () => {
     const api = createMockBackend({ speed: 1 });
     const seen = watch(api);
-    const started = api.tutorStart({ topic: "Tides", noteIds: [], targetLevel: 5 });
+    const started = api.tutorStart({ kind: "tutor", topic: "Tides", noteIds: [], targetLevel: 5 });
     await vi.advanceTimersByTimeAsync(100);
     const s = await started;
     expect(s.targetLevel).toBe(5);
@@ -322,7 +323,7 @@ describe("mock backend: tutor sessions", () => {
     expect(seen.sessions.map((x) => x.status)).toEqual(["thinking", "idle"]);
     expect((await settle(api.tutorGetSession(s.id))).messages).toHaveLength(0);
 
-    const again = api.tutorSend(s.id, "Begin the session.");
+    const again = api.tutorSend(s.id, "Begin the session.", []);
     await vi.runAllTimersAsync();
     await again;
     expect(seen.messages.map((m) => m.role)).toEqual(["user", "tutor"]);
@@ -332,22 +333,22 @@ describe("mock backend: tutor sessions", () => {
   it("the tutor-fail scenario fails the first and third turns; resending retries without repeating the message", async () => {
     const api = createMockBackend({ scenario: "tutor-fail", speed: 0 });
     const seen = watch(api);
-    const s = await api.tutorStart({ topic: null, noteIds: ["concepts/entropy"], targetLevel: null });
+    const s = await api.tutorStart({ kind: "tutor", topic: null, noteIds: ["concepts/entropy"], targetLevel: null });
     await vi.runAllTimersAsync();
     expect(seen.sessions.at(-1)?.status).toBe("failed");
     expect(seen.sessions.at(-1)?.error).toMatch(/exited before replying/);
     expect(seen.messages).toHaveLength(0);
 
-    await api.tutorSend(s.id, "Begin the session.");
+    await api.tutorSend(s.id, "Begin the session.", []);
     await vi.runAllTimersAsync();
     expect(seen.sessions.at(-1)?.status).toBe("idle");
     expect(seen.sessions.at(-1)?.error).toBeNull();
     expect(seen.messages.map((m) => m.role)).toEqual(["user", "tutor"]);
 
-    const first = await api.tutorSend(s.id, "It counts microstates.");
+    const first = await api.tutorSend(s.id, "It counts microstates.", []);
     await vi.runAllTimersAsync();
     expect(seen.sessions.at(-1)?.status).toBe("failed");
-    const retried = await api.tutorSend(s.id, "It counts microstates.");
+    const retried = await api.tutorSend(s.id, "It counts microstates.", []);
     await vi.runAllTimersAsync();
     expect(retried.id).toBe(first.id);
     expect(seen.sessions.at(-1)?.status).toBe("idle");
@@ -357,11 +358,11 @@ describe("mock backend: tutor sessions", () => {
 
   it("refuses to start without an agent or without anything to study, and deletes sessions", async () => {
     const none = createMockBackend({ scenario: "no-agent", speed: 0 });
-    await expect(none.tutorStart({ topic: "Tides", noteIds: [], targetLevel: null })).rejects.toThrow(/No agent CLI/);
-    expect(await none.tutorListSessions()).toHaveLength(2); // earlier sessions stay readable
+    await expect(none.tutorStart({ kind: "tutor", topic: "Tides", noteIds: [], targetLevel: null })).rejects.toThrow(/No agent CLI/);
+    expect(sessionsOfKind(await none.tutorListSessions(), "tutor")).toHaveLength(2); // earlier sessions stay readable
 
     const api = createMockBackend({ speed: 0 });
-    await expect(api.tutorStart({ topic: "  ", noteIds: [], targetLevel: null })).rejects.toThrow(/topic or at least one note/);
+    await expect(api.tutorStart({ kind: "tutor", topic: "  ", noteIds: [], targetLevel: null })).rejects.toThrow(/topic or at least one note/);
     await expect(api.tutorGetSession("nope")).rejects.toThrow(/not found/);
     const [first] = await api.tutorListSessions();
     await api.tutorDeleteSession(first!.id);

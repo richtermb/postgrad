@@ -4,7 +4,7 @@
 
 use postgrad_core::{
     AgentRun, Capture, Card, Graph, Note, Permissions, Postgrad, ReviewStats, SearchHit, Settings,
-    Status, TutorMessage, TutorSession, TutorTranscript,
+    Status, TutorKind, TutorMessage, TutorSession, TutorTranscript,
 };
 use tauri::{AppHandle, State};
 use tauri_plugin_opener::OpenerExt;
@@ -222,17 +222,30 @@ pub async fn tutor_list_sessions(state: State<'_, AppState>) -> CommandResult<Ve
     with_core(&state, |core| Ok(core.tutor_list_sessions())).await
 }
 
-/// Starts a session on a topic, on notes, or both; the tutor's first message
-/// arrives as `tutor:*` events.
+/// Starts a chat session with the agent: `{ kind, topic, noteIds,
+/// targetLevel }`, all optional.
+///
+/// `kind: "tutor"` (the default): a tutoring session on a topic, on notes, or
+/// both; the tutor's first message arrives as `tutor:*` events.
+///
+/// `kind: "curator"`: a graph chat, in which the agent changes the vault as
+/// the user asks. Topic and notes may be left out; the session is returned
+/// `idle` and nothing runs until the first `tutor_send`.
 #[tauri::command(rename_all = "camelCase")]
 pub async fn tutor_start(
     state: State<'_, AppState>,
+    kind: Option<TutorKind>,
     topic: Option<String>,
     note_ids: Option<Vec<String>>,
     target_level: Option<u8>,
 ) -> CommandResult<TutorSession> {
     with_core(&state, move |core| {
-        core.tutor_start(topic, note_ids.unwrap_or_default(), target_level)
+        core.tutor_start(
+            kind.unwrap_or_default(),
+            topic,
+            note_ids.unwrap_or_default(),
+            target_level,
+        )
     })
     .await
 }
@@ -246,15 +259,24 @@ pub async fn tutor_get_session(
     with_core(&state, move |core| core.tutor_get_session(&id)).await
 }
 
-/// Sends the user's message; returns it as stored. The reply arrives as
-/// `tutor:*` events.
-#[tauri::command]
+/// Sends the user's message: `{ id, text, contextNoteIds }`. Returns the
+/// message as stored; the reply arrives as `tutor:*` events.
+///
+/// `contextNoteIds` (optional) are the notes the user has open or selected
+/// in the graph: the agent is told about them, the stored message is not
+/// changed. A graph chat turn is refused while an agent run or another graph
+/// chat turn is changing the vault.
+#[tauri::command(rename_all = "camelCase")]
 pub async fn tutor_send(
     state: State<'_, AppState>,
     id: String,
     text: String,
+    context_note_ids: Option<Vec<String>>,
 ) -> CommandResult<TutorMessage> {
-    with_core(&state, move |core| core.tutor_send(&id, &text)).await
+    with_core(&state, move |core| {
+        core.tutor_send(&id, &text, &context_note_ids.unwrap_or_default())
+    })
+    .await
 }
 
 #[tauri::command]

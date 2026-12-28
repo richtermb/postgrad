@@ -43,6 +43,12 @@ pub enum Event {
         message_id: String,
         text: String,
     },
+    /// What the agent of a graph chat turn is doing to the vault right now
+    /// ("Editing concepts/x.md"). Transient: not stored with the session.
+    TutorActivity {
+        session_id: String,
+        line: String,
+    },
     /// A message of a tutor session is final: the user's as soon as it is
     /// sent, the tutor's when its turn ends.
     TutorMessageAdded {
@@ -125,6 +131,18 @@ mod tests {
         })
         .unwrap();
         assert_eq!(json["type"], "tutorDelta");
+        let activity = serde_json::to_value(Event::TutorActivity {
+            session_id: "s1".into(),
+            line: "Editing concepts/a.md".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            activity,
+            serde_json::json!({
+                "type": "tutorActivity",
+                "payload": { "sessionId": "s1", "line": "Editing concepts/a.md" }
+            })
+        );
         assert_eq!(
             json["payload"],
             serde_json::json!({ "sessionId": "s1", "messageId": "m1", "text": "What" })

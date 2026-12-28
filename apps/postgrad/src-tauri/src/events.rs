@@ -20,6 +20,10 @@ pub const TUTOR_SESSION: &str = "tutor:session";
 /// The tutor's message in progress: `{ sessionId, messageId, text }`, with
 /// `text` everything written so far.
 pub const TUTOR_DELTA: &str = "tutor:delta";
+/// What the agent of a graph chat turn is doing to the vault right now:
+/// `{ sessionId, line }` ("Editing concepts/x.md"). Transient: these lines
+/// are not messages and are not stored.
+pub const TUTOR_ACTIVITY: &str = "tutor:activity";
 /// A message of a tutor session is final: `{ sessionId, message }`.
 pub const TUTOR_MESSAGE: &str = "tutor:message";
 pub const SHAKE_PROGRESS: &str = "shake:progress";
@@ -45,6 +49,10 @@ pub fn frontend_event(event: &Event) -> (&'static str, Value) {
         } => (
             TUTOR_DELTA,
             json!({ "sessionId": session_id, "messageId": message_id, "text": text }),
+        ),
+        Event::TutorActivity { session_id, line } => (
+            TUTOR_ACTIVITY,
+            json!({ "sessionId": session_id, "line": line }),
         ),
         Event::TutorMessageAdded {
             session_id,
@@ -139,8 +147,8 @@ pub fn emit_notice(app: &AppHandle, kind: NoticeKind, message: impl Into<String>
 mod tests {
     use super::*;
     use postgrad_core::{
-        AgentKind, Capture, CaptureStatus, TutorMessage, TutorRole, TutorSession, TutorSkill,
-        TutorStatus,
+        AgentKind, Capture, CaptureStatus, TutorKind, TutorMessage, TutorRole, TutorSession,
+        TutorSkill, TutorStatus,
     };
 
     fn capture() -> Capture {
@@ -155,6 +163,7 @@ mod tests {
             chars: 12,
             status: CaptureStatus::Pending,
             error: None,
+            notes: vec!["concepts/entropy".into()],
         }
     }
 
@@ -165,6 +174,8 @@ mod tests {
         assert_eq!(payload["capturedAt"], "2026-01-01T00:00:00Z");
         assert_eq!(payload["screenshotPath"], "/vault/inbox/a.jpg");
         assert_eq!(payload["status"], "pending");
+        assert_eq!(payload["title"], "Entropy");
+        assert_eq!(payload["notes"], json!(["concepts/entropy"]));
 
         let (name, payload) = frontend_event(&Event::CaptureUpdated(capture()));
         assert_eq!(name, "capture:updated");
@@ -204,6 +215,7 @@ mod tests {
     fn tutor_events_have_the_documented_names_and_shapes() {
         let session = TutorSession {
             id: "s1".into(),
+            kind: TutorKind::Curator,
             title: "Entropy".into(),
             topic: "Entropy".into(),
             note_ids: vec!["concepts/entropy".into()],
@@ -228,6 +240,7 @@ mod tests {
             payload,
             json!({
                 "id": "s1",
+                "kind": "curator",
                 "title": "Entropy",
                 "topic": "Entropy",
                 "noteIds": ["concepts/entropy"],
@@ -254,6 +267,16 @@ mod tests {
         assert_eq!(
             payload,
             json!({ "sessionId": "s1", "messageId": "m2", "text": "What is" })
+        );
+
+        let (name, payload) = frontend_event(&Event::TutorActivity {
+            session_id: "s1".into(),
+            line: "Editing concepts/entropy.md".into(),
+        });
+        assert_eq!(name, "tutor:activity");
+        assert_eq!(
+            payload,
+            json!({ "sessionId": "s1", "line": "Editing concepts/entropy.md" })
         );
 
         let (name, payload) = frontend_event(&Event::TutorMessageAdded {

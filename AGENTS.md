@@ -20,9 +20,20 @@ shows a graph of the notes and runs spaced-repetition reviews.
 - `crates/postgrad-a11y`: the macOS focused-window reader (app, title, URL,
   document path, text). Derived from screenpipe.
 
-Vault layout: `inbox/` (raw captures), `sources/` (one note per capture),
-`concepts/` (one note per concept, linked with `[[wikilinks]]`, with
-flashcards).
+Vault layout: `inbox/` (raw captures), `concepts/` (one note per concept,
+linked with `[[wikilinks]]`, with flashcards and, in its `sources`
+frontmatter, what it was learned from), `.trash/` (notes the agent removed:
+it marks a note `trash: true` and the app moves it there). Vaults made by
+earlier versions also have `sources/` (one note per capture); those notes
+stay readable until the user reorganizes.
+
+The vault is also opened in Obsidian, which resolves `[[links]]` by file name
+only. So a note's file name is its title (`concepts/Hugo Chávez.md`; the rule
+is `vault::note_file_name`) and a link is written with the target's file name.
+`migrate::migrate` enforces both without an agent, when a vault is opened and
+after every agent run: it renames notes, rewrites links, and moves the empty
+notes Obsidian creates for unresolved links to `.trash/`. What it did is
+logged in `.postgrad/migration.log`.
 
 ## Tooling
 
