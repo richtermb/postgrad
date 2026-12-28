@@ -345,3 +345,27 @@ button {
 .think-dot:nth-child(3) {
   animation-delay: 0.3s;
 }
+
+/* Short Markdown (flashcards): inherits the surrounding type, no block spacing. */
+.prose-compact > :first-child {
+  margin-top: 0;
+}
+.prose-compact > :last-child {
+  margin-bottom: 0;
+}
+.prose-compact p {
+  margin: 0.4em 0;
+}
+.prose-compact code {
+  font-size: 0.9em;
+}
+/* KaTeX: match the text colour and keep wide display formulas inside the column. */
+.katex {
+  color: inherit;
+  font-size: 1.05em;
+}
+.katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.25em 0;
+}

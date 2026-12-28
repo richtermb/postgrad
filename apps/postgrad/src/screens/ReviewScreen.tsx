@@ -6,6 +6,10 @@ import { api } from "../lib/api";
 import { plural } from "../lib/format";
 import { errorMessage, useApp } from "../lib/store";
 import type { Card, Rating } from "../lib/types";
+import { Markdown } from "../components/Markdown";
+import type { NoteRef } from "../lib/types";
+
+const NO_LINKS: readonly NoteRef[] = [];
 
 const RATINGS: { rating: Rating; label: string; hint: string; tone: string }[] = [
   { rating: 1, label: "Again", hint: "Forgot it", tone: "text-danger" },
@@ -150,15 +154,15 @@ export function ReviewScreen({ onOpenNote, onGoToGraph }: { onOpenNote: (id: str
 
             <div className="rounded-xl border border-line bg-surface" data-testid="review-card" data-card-id={card.id}>
               <div className="px-7 pt-7 pb-6">
-                <p className="text-[19px] leading-[1.45] font-medium tracking-[-0.005em] text-balance text-fg" data-testid="card-question">
-                  {card.question}
-                </p>
+                <div className="text-[19px] leading-[1.45] font-medium tracking-[-0.005em] text-balance text-fg" data-testid="card-question">
+                  <Markdown compact markdown={card.question} links={NO_LINKS} onOpenNote={onOpenNote} />
+                </div>
               </div>
               {revealed ? (
                 <div className="animate-fade border-t border-line px-7 pt-5 pb-7">
-                  <p className="text-[16px] leading-[1.6] text-fg" data-testid="card-answer">
-                    {card.answer}
-                  </p>
+                  <div className="text-[16px] leading-[1.6] text-fg" data-testid="card-answer">
+                    <Markdown compact markdown={card.answer} links={NO_LINKS} onOpenNote={onOpenNote} />
+                  </div>
                 </div>
               ) : (
                 <div className="border-t border-dashed border-line px-7 py-5 text-[13px] text-faint">Try to recall the answer before revealing it.</div>

@@ -109,18 +109,24 @@ It sets the efficiency limit of every heat engine (the [[Carnot cycle]]), it giv
     "Boltzmann's entropy formula",
     PHYS,
     `
-\`\`\`
-S = k_B ln W
-\`\`\`
+$$
+S = k_B \\ln W
+$$
 
-The entropy \`S\` of a macrostate is proportional to the logarithm of \`W\`, the number of microstates that realise it (see [[Microstates and macrostates]]). The constant \`k_B ≈ 1.380649 × 10⁻²³ J/K\` converts a pure count into thermodynamic units.
+The entropy $S$ of a macrostate is proportional to the logarithm of $W$, the number of microstates that realise it (see [[Microstates and macrostates]]). The constant $k_B \\approx 1.380649 \\times 10^{-23}\\ \\mathrm{J/K}$ converts a pure count into thermodynamic units.
 
-The logarithm is what makes entropy **additive**: two independent systems have \`W₁ × W₂\` joint microstates, and \`ln(W₁W₂) = ln W₁ + ln W₂\`.
+The logarithm is what makes entropy **additive**: two independent systems have \\(W_1 \\times W_2\\) joint microstates, and \\(\\ln(W_1 W_2) = \\ln W_1 + \\ln W_2\\).
 
-The formula is carved on Boltzmann's tombstone in Vienna, although it was Max Planck who first wrote it in this form. When microstates are not equally likely it generalises to the Gibbs entropy \`S = −k_B Σ pᵢ ln pᵢ\`, which is [[Shannon entropy]] up to a constant. It is the bridge between [[Entropy]] as heat and [[Statistical mechanics]].
+The formula is carved on Boltzmann's tombstone in Vienna, although it was Max Planck who first wrote it in this form. When microstates are not equally likely it generalises to the Gibbs entropy
+
+\\[
+S = -k_B \\sum_i p_i \\ln p_i ,
+\\]
+
+which is [[Shannon entropy]] up to a constant. It is the bridge between [[Entropy]] as heat and [[Statistical mechanics]].
 `,
     [
-      ["Write Boltzmann's entropy formula and say what W is.", "S = k_B ln W, where W is the number of microstates consistent with the macrostate."],
+      ["Write Boltzmann's entropy formula and say what $W$ is.", "$S = k_B \\ln W$, where $W$ is the number of microstates consistent with the macrostate."],
       ["Why is there a logarithm in S = k_B ln W?", "It makes entropy additive: independent systems multiply their microstate counts, and the log turns that product into a sum."],
     ],
   ),

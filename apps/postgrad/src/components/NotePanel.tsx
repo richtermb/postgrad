@@ -9,6 +9,9 @@ import { noteBody } from "../lib/wikilinks";
 import { Markdown } from "./Markdown";
 import { Button, IconButton, Pill, SectionLabel, Spinner, cx } from "./ui";
 
+const NO_CARD_LINKS: readonly NoteRef[] = [];
+const noop = () => undefined;
+
 export function KindIcon({ kind, className }: { kind: NoteKind | string; className?: string }) {
   const Icon = kind === "concept" ? Lightbulb : kind === "source" ? FileText : StickyNote;
   return <Icon className={cx("h-3.5 w-3.5 shrink-0", kind === "concept" ? "text-accent" : kind === "source" ? "text-warn" : "text-faint", className)} aria-hidden="true" />;
@@ -285,12 +288,18 @@ function CardRow({ card }: { card: Card }) {
   return (
     <li className="rounded-lg border border-line bg-bg">
       <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open} className="flex w-full items-start gap-3 px-3 py-2 text-left">
-        <span className="min-w-0 flex-1 text-[13px] leading-snug text-fg">{card.question}</span>
+        <span className="min-w-0 flex-1 text-[13px] leading-snug text-fg">
+          <Markdown compact markdown={card.question} links={NO_CARD_LINKS} onOpenNote={noop} />
+        </span>
         <Pill tone={label === "due" ? "danger" : label === "new" ? "accent" : "neutral"} className="mt-px">
           {label}
         </Pill>
       </button>
-      {open && <p className="animate-fade border-t border-line px-3 py-2 text-[13px] leading-snug text-muted">{card.answer}</p>}
+      {open && (
+        <div className="animate-fade border-t border-line px-3 py-2 text-[13px] leading-snug text-muted">
+          <Markdown compact markdown={card.answer} links={NO_CARD_LINKS} onOpenNote={noop} />
+        </div>
+      )}
     </li>
   );
 }
