@@ -1239,7 +1239,11 @@ mod tests {
         let same = dir.path().join("Note.md");
         let other = dir.path().join("Other.md");
         fs::write(&from, "text").unwrap();
-        fs::hard_link(&from, &same).unwrap();
+        // On a case-insensitive file system "Note.md" already is the file,
+        // so there is nothing to link: that is the real case under test.
+        if let Err(err) = fs::hard_link(&from, &same) {
+            assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        }
         fs::write(&other, "other").unwrap();
         assert!(same_file(&from, &same));
         assert!(!same_file(&from, &other));
